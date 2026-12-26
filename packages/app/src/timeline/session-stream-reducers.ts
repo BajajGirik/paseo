@@ -1,8 +1,11 @@
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import type { AgentStreamEventPayload } from "@getpaseo/protocol/messages";
-import { selectAgentTimelineState, useSessionStore } from "@/stores/session-store";
 import {
-  advanceTimelinePosition,
+  type AgentTimelineState,
+  selectAgentTimelineState,
+  useSessionStore,
+} from "@/stores/session-store";
+import {
   type AssistantMessageItem,
   type StreamItem,
   type TimelinePosition,
@@ -16,6 +19,7 @@ import {
   flushHeadToTail,
   hydrateStreamState,
   isAgentToolCallItem,
+  isAwaitingDaemonRow,
   mergeAgentToolCallItem,
   normalizeChunk,
   reconcileSplitCompactions,
@@ -387,6 +391,7 @@ function deriveBootstrapTailTimelinePolicy({
   endCursor,
   isInitializing,
   hasActiveInitDeferred,
+  currentCursor,
 }: {
   direction: TimelineDirection;
   reset: boolean;
@@ -394,6 +399,7 @@ function deriveBootstrapTailTimelinePolicy({
   endCursor: { seq: number } | null;
   isInitializing: boolean;
   hasActiveInitDeferred: boolean;
+  currentCursor: TimelineCursor | undefined;
 }): {
   replace: boolean;
   catchUpCursor: { epoch: string; endSeq: number } | null;
@@ -402,7 +408,12 @@ function deriveBootstrapTailTimelinePolicy({
     return { replace: true, catchUpCursor: null };
   }
 
-  const isBootstrapTailInit = direction === "tail" && isInitializing && hasActiveInitDeferred;
+  // Live rows can load a new chat's history from its first row before its first page lands.
+  const isBootstrapTailInit =
+    direction === "tail" &&
+    isInitializing &&
+    hasActiveInitDeferred &&
+    currentCursor?.epoch !== epoch;
   if (!isBootstrapTailInit) {
     return { replace: false, catchUpCursor: null };
   }
@@ -434,11 +445,9 @@ function deriveResumeTailPolicy(input: {
   if (input.currentCursor.epoch !== input.epoch) {
     return { kind: "replace", preserveContinuity: false };
   }
-  if (input.windowMaxSeq === input.currentCursor.endSeq) {
+  // Live rows can overtake a page on its way. History never shrinks within an epoch.
+  if (input.windowMaxSeq <= input.currentCursor.endSeq) {
     return { kind: "discard" };
-  }
-  if (input.windowMaxSeq < input.currentCursor.endSeq) {
-    return { kind: "replace", preserveContinuity: false };
   }
   if (input.pageStartSeq !== null && input.pageStartSeq <= input.currentCursor.endSeq + 1) {
     return { kind: "append" };
@@ -487,15 +496,15 @@ function mergeTimelineWindow(args: {
 
   const startSeq = payload.startCursor.seq;
   const endSeq = payload.endCursor.seq;
-  const projected = reconcileOverlappingProjectedStreamItems({
+  const projected = replacePartialRows({
     tail: currentTail,
     head: currentHead,
     units: timelineUnits,
     epoch: payload.epoch,
-    currentEndSeq: currentCursor.endSeq,
+    loadedEndSeq: currentCursor.endSeq,
   });
-  // Reconciled rows already contain the page snapshot and skip hydration below.
-  const reconciledEnds = new Set(Array.from(projected.reconciledUnits, (unit) => unit.seqEnd));
+  // Replaced rows already contain the page snapshot and skip hydration below.
+  const replacedEnds = new Set(Array.from(projected.replacedUnits, (unit) => unit.seqEnd));
   // Later work on the page seals a live thought before history is ordered.
   const liveThought = projected.head.at(-1);
   const position = liveThought?.kind === "thought" ? liveThought.timelineCursor : undefined;
@@ -510,11 +519,11 @@ function mergeTimelineWindow(args: {
     const cursor = item.timelineCursor;
     if (cursor?.epoch !== payload.epoch) return true;
     const outsideWindow = cursor.seq < startSeq || cursor.seq > endSeq;
-    return outsideWindow || reconciledEnds.has(cursor.seq);
+    return outsideWindow || replacedEnds.has(cursor.seq);
   });
   const reservedItemIds = new Set([...retainedTail, ...retainedHead].map((item) => item.id));
   const missing = timelineUnits.filter((unit) => {
-    if (projected.reconciledUnits.has(unit)) return false;
+    if (projected.replacedUnits.has(unit)) return false;
     if (unit.event.type !== "timeline" || unit.event.item.type !== "reasoning") return true;
     return !retainedHead.some((item) => {
       if (item.kind !== "thought" || item.timelineCursor?.epoch !== payload.epoch) return false;
@@ -715,7 +724,7 @@ function acceptIncrementalTimelineUnits(args: {
   }
 
   return {
-    acceptedUnits: timelineUnits,
+    acceptedUnits: timelineUnits.filter((unit) => unit.seqEnd > currentCursor.endSeq),
     cursor: { ...currentCursor, endSeq: responseEndSeq },
     gapCursor: null,
   };
@@ -855,34 +864,6 @@ function mergeOlderTimelinePage(input: {
   return [...retainedBefore, ...mergePrependedCanonicalTail(input.page, currentAtOrAfterPage)];
 }
 
-function replaceLiveAssistantWithProjectedText(params: {
-  head: StreamItem[];
-  event: AgentStreamEventPayload;
-  timestamp: Date;
-  timelineCursor: TimelinePosition;
-}): StreamItem[] | null {
-  const { head, event, timestamp, timelineCursor } = params;
-  if (event.type !== "timeline" || event.item.type !== "assistant_message") {
-    return null;
-  }
-  const index = head.findLastIndex((item) => item.kind === "assistant_message");
-  const current = head[index];
-  if (!current || current.kind !== "assistant_message") {
-    return null;
-  }
-  if (!event.item.text.startsWith(current.text)) {
-    return null;
-  }
-  const next = [...head];
-  next[index] = {
-    ...current,
-    text: event.item.text,
-    timestamp,
-    ...advanceTimelinePosition(current.timelineCursor, timelineCursor),
-  };
-  return next;
-}
-
 function coversItem(unit: TimelineUnit, epoch: string, item: StreamItem): boolean {
   const cursor = item.timelineCursor;
   return (
@@ -891,179 +872,65 @@ function coversItem(unit: TimelineUnit, epoch: string, item: StreamItem): boolea
   );
 }
 
-function reconcileOverlappingProjectedAssistant(params: {
+/**
+ * A page returns whole rows, so a reply or thought the chat holds part of comes back complete and
+ * takes the place of that part. Rows match by source position: the daemon can split one provider
+ * message into several rows, and an earlier reply can have the same text.
+ */
+function replacePartialRow(params: {
   tail: StreamItem[];
   head: StreamItem[];
   unit: TimelineUnit;
   epoch: string;
-  currentEndSeq: number;
-}): { tail: StreamItem[]; head: StreamItem[]; reconciled: boolean } {
-  const { unit, currentEndSeq, epoch } = params;
-  const unchanged = { tail: params.tail, head: params.head, reconciled: false };
-  if (unit.event.type !== "timeline" || unit.event.item.type !== "assistant_message") {
-    return unchanged;
-  }
+}): { tail: StreamItem[]; head: StreamItem[] } | null {
+  const { tail, head, unit, epoch } = params;
+  if (unit.event.type !== "timeline") return null;
+  const { item: row } = unit.event;
+  if (row.type !== "assistant_message" && row.type !== "reasoning") return null;
 
-  const projectedText = unit.event.item.text;
-  const projectedMessageId = unit.event.item.messageId;
-  const crossesCursor = unit.sourceSeqRanges.some(
-    (range) => range.startSeq <= currentEndSeq && range.endSeq > currentEndSeq,
-  );
-  // A steer occupies the gap between source ranges. Match that projected reply
-  // by its source positions because a tool call can split rows with the same id.
-  const bridgesSteer =
-    unit.sourceSeqRanges.length > 1 &&
-    projectedMessageId !== undefined &&
-    unit.seqEnd > currentEndSeq &&
-    unit.sourceSeqRanges.some((range) => range.endSeq <= currentEndSeq);
-  if (!crossesCursor && !bridgesSteer) return unchanged;
+  const kind = row.type === "reasoning" ? "thought" : "assistant_message";
+  const isPart = (item: StreamItem) => item.kind === kind && coversItem(unit, epoch, item);
+  // A prompt sent mid-row can split the row the chat holds. The first part keeps the place.
+  const first = tail.find(isPart) ?? head.find(isPart);
+  if (first?.kind !== "assistant_message" && first?.kind !== "thought") return null;
 
-  const matches = (item: StreamItem) => {
-    if (item.kind !== "assistant_message") return false;
-    if (bridgesSteer) return item.messageId === projectedMessageId && coversItem(unit, epoch, item);
-    if (projectedMessageId && item.messageId) return item.messageId === projectedMessageId;
-    return projectedText.startsWith(item.text);
-  };
-  const findMatch = (items: StreamItem[]) => {
-    const index = items.findLastIndex(matches);
-    const current = items[index];
-    return current?.kind === "assistant_message" ? { current, index } : null;
-  };
-
-  const headMatch = findMatch(params.head);
-  const tailMatch = findMatch(params.tail);
-  // Keep a cached reply before the steer even if a live suffix also exists.
-  const match = bridgesSteer ? (tailMatch ?? headMatch) : (headMatch ?? tailMatch);
-  if (!match) return unchanged;
-
-  const messageId = projectedMessageId ?? match.current.messageId;
-  const replacement: AssistantMessageItem = {
-    ...match.current,
-    ...(messageId !== undefined ? { messageId } : {}),
-    text: projectedText,
+  const messageId = row.type === "assistant_message" ? row.messageId : undefined;
+  const whole = {
+    ...first,
+    ...(messageId ? { messageId } : {}),
+    text: normalizeChunk(row.text).chunk,
     timestamp: unit.timestamp,
-    timelineCursor: { epoch: params.epoch, seq: unit.seqEnd, anchorSeq: unit.seq },
+    timelineCursor: { epoch, seq: unit.seqEnd, anchorSeq: unit.seq },
   };
-  const replaceMatch = (items: StreamItem[], index: number) => {
-    const next = [...items];
-    next[index] = replacement;
-    return next;
-  };
-
-  const removeMatch = (items: StreamItem[], index: number) => [
-    ...items.slice(0, index),
-    ...items.slice(index + 1),
-  ];
-  if (bridgesSteer && tailMatch) {
-    return {
-      tail: replaceMatch(params.tail, tailMatch.index),
-      head: headMatch ? removeMatch(params.head, headMatch.index) : params.head,
-      reconciled: true,
-    };
-  }
-  if (headMatch) {
-    return {
-      // Live chunks can arrive before catch-up while their cached prefix is still painted.
-      // The projected reply owns both copies; keeping the prefix would duplicate it and
-      // cause completion to discard the updated head as an already-committed item.
-      tail:
-        tailMatch && coversItem(unit, epoch, tailMatch.current)
-          ? removeMatch(params.tail, tailMatch.index)
-          : params.tail,
-      head: replaceMatch(params.head, headMatch.index),
-      reconciled: true,
-    };
-  }
-  return {
-    tail: replaceMatch(params.tail, match.index),
-    head: params.head,
-    reconciled: true,
-  };
+  const replaceIn = (items: StreamItem[]) =>
+    items.some(isPart)
+      ? items.flatMap((item) => {
+          if (item === first) return [whole];
+          return isPart(item) ? [] : [item];
+        })
+      : items;
+  return { tail: replaceIn(tail), head: replaceIn(head) };
 }
 
-function reconcileOverlappingProjectedReasoning(params: {
-  tail: StreamItem[];
-  head: StreamItem[];
-  unit: TimelineUnit;
-  epoch: string;
-  currentEndSeq: number;
-}): { tail: StreamItem[]; head: StreamItem[]; reconciled: boolean } {
-  const { unit } = params;
-  if (
-    unit.event.type !== "timeline" ||
-    unit.event.item.type !== "reasoning" ||
-    !unit.sourceSeqRanges.some(
-      (range) => range.startSeq <= params.currentEndSeq && range.endSeq >= params.currentEndSeq,
-    )
-  ) {
-    return { tail: params.tail, head: params.head, reconciled: false };
-  }
-
-  const { chunk: projectedText } = normalizeChunk(unit.event.item.text);
-  // An optimistic prompt can split one daemon thought across the tail and head.
-  // Keep the first fragment in place and consume every other covered fragment.
-  const covered = (item: StreamItem) =>
-    item.kind === "thought" && coversItem(unit, params.epoch, item);
-  const first = params.tail.find(covered) ?? params.head.find(covered);
-  const legacy = (item: StreamItem) => {
-    if (item.kind !== "thought" || item.timelineCursor) return false;
-    return projectedText.startsWith(item.text);
-  };
-  const target = first ?? params.head.findLast(legacy) ?? params.tail.findLast(legacy);
-  if (!target || target.kind !== "thought")
-    return { tail: params.tail, head: params.head, reconciled: false };
-  const replaceIn = (items: StreamItem[]) => {
-    if (!items.some((item) => item === target || covered(item))) return items;
-    return items.flatMap((item): StreamItem[] => {
-      if (item !== target) return covered(item) ? [] : [item];
-      return [
-        {
-          ...target,
-          text: projectedText,
-          timelineCursor: { epoch: params.epoch, seq: unit.seqEnd, anchorSeq: unit.seq },
-          timestamp: unit.timestamp,
-          status: items === params.tail ? "ready" : target.status,
-        },
-      ];
-    });
-  };
-  return { tail: replaceIn(params.tail), head: replaceIn(params.head), reconciled: true };
-}
-
-function reconcileOverlappingProjectedStreamItems(params: {
+function replacePartialRows(params: {
   tail: StreamItem[];
   head: StreamItem[];
   units: TimelineUnit[];
   epoch: string;
-  currentEndSeq: number | undefined;
-}): { tail: StreamItem[]; head: StreamItem[]; reconciledUnits: Set<TimelineUnit> } {
-  let tail = params.tail;
-  let head = params.head;
-  const reconciledUnits = new Set<TimelineUnit>();
-  if (params.currentEndSeq === undefined) return { tail, head, reconciledUnits };
-
-  for (const unit of params.units) {
-    let reconciled = reconcileOverlappingProjectedAssistant({
-      tail,
-      head,
-      unit,
-      epoch: params.epoch,
-      currentEndSeq: params.currentEndSeq,
-    });
-    if (!reconciled.reconciled) {
-      reconciled = reconcileOverlappingProjectedReasoning({
-        tail,
-        head,
-        unit,
-        epoch: params.epoch,
-        currentEndSeq: params.currentEndSeq,
-      });
-    }
-    tail = reconciled.tail;
-    head = reconciled.head;
-    if (reconciled.reconciled) reconciledUnits.add(unit);
+  loadedEndSeq: number | undefined;
+}): { tail: StreamItem[]; head: StreamItem[]; replacedUnits: Set<TimelineUnit> } {
+  const { units, epoch, loadedEndSeq } = params;
+  let { tail, head } = params;
+  const replacedUnits = new Set<TimelineUnit>();
+  if (loadedEndSeq === undefined) return { tail, head, replacedUnits };
+  for (const unit of units) {
+    if (unit.seq > loadedEndSeq || unit.seqEnd < loadedEndSeq) continue;
+    const replaced = replacePartialRow({ tail, head, unit, epoch });
+    if (!replaced) continue;
+    ({ tail, head } = replaced);
+    replacedUnits.add(unit);
   }
-  return { tail, head, reconciledUnits };
+  return { tail, head, replacedUnits };
 }
 
 function applyCanonicalForwardUnit(params: {
@@ -1090,61 +957,15 @@ function applyCanonicalForwardUnit(params: {
       acknowledgedClientMessageIds: applied.acknowledgedClientMessageIds ?? [],
     };
   }
-  const { contiguousFromSeq } = params;
-  if (params.head.length === 0) {
-    return {
-      tail: reduceStreamUpdate(params.tail, event, timestamp, {
-        source: "canonical",
-        timelineCursor,
-        contiguousFromSeq,
-      }),
-      head: params.head,
-      acknowledgedClientMessageIds: [],
-    };
-  }
-  const replacedHead = replaceLiveAssistantWithProjectedText({
-    head: params.head,
-    event,
-    timestamp,
-    timelineCursor,
-  });
-  if (replacedHead) {
-    return { tail: params.tail, head: replacedHead, acknowledgedClientMessageIds: [] };
-  }
-
-  const activeAssistant = params.head.findLast(
-    (item): item is Extract<StreamItem, { kind: "assistant_message" }> =>
-      item.kind === "assistant_message",
-  );
-  if (
-    event.type === "timeline" &&
-    event.item.type === "assistant_message" &&
-    event.item.messageId !== undefined &&
-    event.item.messageId !== activeAssistant?.messageId
-  ) {
-    return {
-      tail: flushHeadToTail(params.tail, params.head),
-      head: reduceStreamUpdate([], event, timestamp, {
-        source: "canonical",
-        timelineCursor,
-      }),
-      acknowledgedClientMessageIds: [],
-    };
-  }
-
-  const applied = applyStreamEvent({
-    tail: params.tail,
-    head: params.head,
-    event,
-    timestamp,
-    source: "canonical",
-    timelineCursor,
-    contiguousFromSeq,
-  });
+  // The row follows everything the chat holds, so what was streaming before it is finished.
   return {
-    tail: applied.tail,
-    head: applied.head,
-    acknowledgedClientMessageIds: applied.acknowledgedClientMessageIds ?? [],
+    tail: reduceStreamUpdate(flushHeadToTail(params.tail, params.head), event, timestamp, {
+      source: "canonical",
+      timelineCursor,
+      contiguousFromSeq: params.contiguousFromSeq,
+    }),
+    head: [],
+    acknowledgedClientMessageIds: [],
   };
 }
 
@@ -1156,18 +977,17 @@ function applyAcceptedForwardTimelineUnits(params: {
   currentStartSeq: number | undefined;
   currentEndSeq: number | undefined;
 }): { tail: StreamItem[]; head: StreamItem[]; acknowledgedClientMessageIds: string[] } {
-  const reconciled = reconcileOverlappingProjectedStreamItems({
+  const replaced = replacePartialRows({
     tail: params.currentTail,
     head: params.currentHead,
     units: params.units,
     epoch: params.epoch,
-    currentEndSeq: params.currentEndSeq,
+    loadedEndSeq: params.currentEndSeq,
   });
-  let tail = reconciled.tail;
-  let head = reconciled.head;
+  let { tail, head } = replaced;
 
   for (const unit of params.units) {
-    if (reconciled.reconciledUnits.has(unit)) continue;
+    if (replaced.replacedUnits.has(unit)) continue;
     const applied = applyCanonicalForwardUnit({
       tail,
       head,
@@ -1549,6 +1369,7 @@ export function processTimelineResponse(
     endCursor: payload.endCursor,
     isInitializing,
     hasActiveInitDeferred,
+    currentCursor,
   });
   const replace = bootstrapPolicy.replace;
   const sideEffects: TimelineReducerSideEffect[] = [];
@@ -1608,12 +1429,8 @@ export function processTimelineResponse(
       toHydratedEvents,
     });
   } else {
-    const incrementalUnits =
-      resumeTailPolicy.kind === "append" && currentCursor
-        ? timelineUnits.filter((unit) => unit.seqEnd > currentCursor.endSeq)
-        : timelineUnits;
     timelineResult = applyTimelineIncrementalPath({
-      timelineUnits: incrementalUnits,
+      timelineUnits,
       payload,
       currentTail,
       currentHead,
@@ -1715,21 +1532,54 @@ interface TimelineSequencingGateResult {
   sideEffects: AgentStreamReducerSideEffect[];
 }
 
+/**
+ * What a chat's loaded rows say about a live row that does not directly follow them.
+ * - `current`: the chat had caught up, so the rows in between were missed and have to be asked for.
+ * - `catching-up`: the chat is already owed the rows in between.
+ * - `unplaced`: also owed, and the rows it shows have no known position, so no row can follow them.
+ */
+export type LoadedHistoryState = "current" | "catching-up" | "unplaced";
+
 export interface ProcessAgentStreamEventsInput {
   events: AgentStreamReducerEvent[];
   currentTail: StreamItem[];
   currentHead: StreamItem[];
   currentCursor: TimelineCursor | undefined;
-  hasAuthoritativeBaseline?: boolean;
-  isDetached?: boolean;
+  /** Defaults to `current`. */
+  history?: LoadedHistoryState;
+}
+
+export interface ProcessAgentStreamEventsOutput extends Omit<
+  ProcessAgentStreamEventOutput,
+  "sideEffects"
+> {
+  /** The first event that does not follow the loaded end, and everything that arrived after it. */
+  waiting: AgentStreamReducerEvent[];
+  /** The loaded end after which rows were missed. Null when nothing has to be asked for. */
+  missingAfter: TimelineEnd | null;
+}
+
+interface TimelineEnd {
+  epoch: string;
+  endSeq: number;
 }
 
 export type AgentStreamReducerSnapshot = Omit<ProcessAgentStreamEventsInput, "events">;
 
+/**
+ * Applies each chat's live events in history order. An event the loaded history does not lead up
+ * to waits here, with everything that arrived after it, until a page brings the chat up to it.
+ */
 export interface AgentStreamReducerQueue {
   enqueue: (agentId: string, event: AgentStreamReducerEvent) => void;
   flush: () => void;
   flushAgent: (agentId: string) => void;
+  /** A page of the chat's newest history was applied: continues from the end it loaded. */
+  historyLoaded: (agentId: string) => void;
+  /** Whether events are left that only a page of history can place. */
+  hasWaitingEvents: (agentId: string) => boolean;
+  /** Forgets the events of a chat that lost its transcript. Showing it again reads history. */
+  discardAgent: (agentId: string) => void;
   dispose: (options?: { flush?: boolean }) => void;
 }
 
@@ -1737,10 +1587,10 @@ export interface CreateAgentStreamReducerQueueInput {
   getSnapshot: (agentId: string) => AgentStreamReducerSnapshot;
   commit: (
     agentId: string,
-    result: ProcessAgentStreamEventOutput,
-    events: AgentStreamReducerEvent[],
+    result: ProcessAgentStreamEventsOutput,
+    appliedEvents: AgentStreamReducerEvent[],
   ) => void;
-  handleSideEffects: (agentId: string, sideEffects: AgentStreamReducerSideEffect[]) => void;
+  recoverGap: (agentId: string, missingAfter: { epoch: string; endSeq: number }) => void;
   scheduleFlush: (callback: () => void) => number;
   cancelFlush: (id: number) => void;
 }
@@ -1981,21 +1831,37 @@ export function processAgentStreamEvent(
   };
 }
 
+function hasTimelinePosition(
+  event: AgentStreamReducerEvent,
+): event is AgentStreamReducerEvent & { seq: number; epoch: string } {
+  return (
+    (event.event.type === "timeline" || event.event.type === "rewind") &&
+    event.seq !== undefined &&
+    event.epoch !== undefined
+  );
+}
+
+/** Whether rows are missing between the loaded end and this event. */
+function isAheadOfHistory(
+  event: AgentStreamReducerEvent,
+  cursor: TimelineCursor | undefined,
+  history: LoadedHistoryState,
+): boolean {
+  // Turn and permission events write no rows, so they have no place to miss.
+  if (!hasTimelinePosition(event)) return false;
+  if (history === "unplaced") return true;
+  const { epoch, seq } = event;
+  const decision = classifySessionTimelineSeq({ cursor: cursor ?? null, epoch, seq });
+  // The first row of a new epoch replaces a current chat. One still catching up has a page coming.
+  if (decision === "drop_epoch") return history !== "current" || seq !== 1;
+  return decision === "gap";
+}
+
+/** Applies events in order until one is ahead of the loaded history. */
 export function processAgentStreamEvents(
   input: ProcessAgentStreamEventsInput,
-): ProcessAgentStreamEventOutput {
-  if (input.isDetached) {
-    return {
-      tail: input.currentTail,
-      head: input.currentHead,
-      changedTail: false,
-      changedHead: false,
-      cursor: input.currentCursor ?? null,
-      cursorChanged: false,
-      acknowledgedClientMessageIds: [],
-      sideEffects: [],
-    };
-  }
+): ProcessAgentStreamEventsOutput {
+  const { history = "current" } = input;
   let tail = input.currentTail;
   let head = input.currentHead;
   let cursor = input.currentCursor;
@@ -2003,10 +1869,21 @@ export function processAgentStreamEvents(
   let changedHead = false;
   let cursorChanged = false;
   let taskSnapshot: TodoEntry[] | undefined;
+  let waiting: AgentStreamReducerEvent[] = [];
+  let missingAfter: TimelineEnd | null = null;
   const acknowledgedClientMessageIds = new Set<string>();
-  const sideEffects: AgentStreamReducerSideEffect[] = [];
 
-  for (const reducerEvent of input.events) {
+  for (const [index, reducerEvent] of input.events.entries()) {
+    if (isAheadOfHistory(reducerEvent, cursor, history)) {
+      waiting = input.events.slice(index);
+      if (history === "current") {
+        missingAfter = {
+          epoch: cursor?.epoch ?? reducerEvent.epoch ?? "",
+          endSeq: cursor?.endSeq ?? 0,
+        };
+      }
+      break;
+    }
     const result = processAgentStreamEvent({
       event: reducerEvent.event,
       seq: reducerEvent.seq,
@@ -2014,7 +1891,6 @@ export function processAgentStreamEvents(
       currentTail: tail,
       currentHead: head,
       currentCursor: cursor,
-      hasAuthoritativeBaseline: input.hasAuthoritativeBaseline,
       timestamp: reducerEvent.timestamp,
     });
 
@@ -2022,7 +1898,6 @@ export function processAgentStreamEvents(
     head = result.head;
     changedTail = changedTail || result.changedTail;
     changedHead = changedHead || result.changedHead;
-    sideEffects.push(...result.sideEffects);
     for (const clientMessageId of result.acknowledgedClientMessageIds) {
       acknowledgedClientMessageIds.add(clientMessageId);
     }
@@ -2045,14 +1920,27 @@ export function processAgentStreamEvents(
     cursorChanged,
     acknowledgedClientMessageIds: [...acknowledgedClientMessageIds],
     ...(taskSnapshot !== undefined ? { taskSnapshot } : {}),
-    sideEffects,
+    waiting,
+    missingAfter,
   };
+}
+
+/**
+ * A chat whose history cannot be read keeps receiving events. Past this many it keeps only the
+ * newest row: that row is still ahead of the loaded end, so the ones before it are read again.
+ */
+export const MAX_WAITING_STREAM_EVENTS = 5_000;
+
+interface AgentEventQueue {
+  events: AgentStreamReducerEvent[];
+  /** The loaded end whose following rows were already asked for. */
+  askedAfter: TimelineEnd | null;
 }
 
 export function createAgentStreamReducerQueue(
   input: CreateAgentStreamReducerQueueInput,
 ): AgentStreamReducerQueue {
-  const pendingByAgentId = new Map<string, AgentStreamReducerEvent[]>();
+  const queues = new Map<string, AgentEventQueue>();
   let scheduledFlushId: number | null = null;
 
   const cancelScheduledFlush = () => {
@@ -2063,29 +1951,60 @@ export function createAgentStreamReducerQueue(
     scheduledFlushId = null;
   };
 
-  const flushAgent = (agentId: string) => {
-    const events = pendingByAgentId.get(agentId);
-    if (!events || events.length === 0) {
-      return;
-    }
-    pendingByAgentId.delete(agentId);
-    if (pendingByAgentId.size === 0) {
+  const forgetQueue = (agentId: string) => {
+    queues.delete(agentId);
+    if (queues.size === 0) {
       cancelScheduledFlush();
-    }
-
-    const result = processAgentStreamEvents({
-      events,
-      ...input.getSnapshot(agentId),
-    });
-
-    input.commit(agentId, result, events);
-    if (result.sideEffects.length > 0) {
-      input.handleSideEffects(agentId, result.sideEffects);
     }
   };
 
+  /** Returns the loaded end after which rows are missing, if the waiting events prove any are. */
+  const applyFollowingEvents = (agentId: string, queue: AgentEventQueue): TimelineEnd | null => {
+    const { events } = queue;
+    if (events.length === 0) return null;
+    const result = processAgentStreamEvents({ events, ...input.getSnapshot(agentId) });
+    queue.events = result.waiting;
+    if (result.waiting.length === 0) forgetQueue(agentId);
+
+    const applied = events.slice(0, events.length - result.waiting.length);
+    if (applied.length > 0) input.commit(agentId, result, applied);
+    return result.missingAfter;
+  };
+
+  const askOnce = (agentId: string, queue: AgentEventQueue, missingAfter: TimelineEnd | null) => {
+    if (!missingAfter || isSameEnd(queue.askedAfter, missingAfter)) return;
+    queue.askedAfter = missingAfter;
+    input.recoverGap(agentId, missingAfter);
+  };
+
+  const flushAgent = (agentId: string) => {
+    const queue = queues.get(agentId);
+    if (!queue) return;
+    askOnce(agentId, queue, applyFollowingEvents(agentId, queue));
+  };
+
+  const historyLoaded = (agentId: string) => {
+    const queue = queues.get(agentId);
+    if (!queue) return;
+    let missingAfter = applyFollowingEvents(agentId, queue);
+    // The daemon was asked for the rows after this end and has none, so nothing leads to the event.
+    while (missingAfter && isSameEnd(queue.askedAfter, missingAfter)) {
+      queue.events = queue.events.slice(1);
+      if (queue.events.length === 0) forgetQueue(agentId);
+      missingAfter = applyFollowingEvents(agentId, queue);
+    }
+    askOnce(agentId, queue, missingAfter);
+  };
+
+  const dropWaitingEvents = (agentId: string, queue: AgentEventQueue) => {
+    flushAgent(agentId);
+    if (queue.events.length <= MAX_WAITING_STREAM_EVENTS) return;
+    const newestRow = queue.events.findLast(hasTimelinePosition);
+    queue.events = newestRow ? [newestRow] : [];
+  };
+
   const flush = () => {
-    const agentIds = Array.from(pendingByAgentId.keys());
+    const agentIds = Array.from(queues.keys());
     for (const agentId of agentIds) {
       flushAgent(agentId);
     }
@@ -2103,25 +2022,35 @@ export function createAgentStreamReducerQueue(
 
   return {
     enqueue(agentId, event) {
-      const pending = pendingByAgentId.get(agentId);
-      if (pending) {
-        pending.push(event);
+      const queue = queues.get(agentId);
+      if (queue) {
+        queue.events.push(event);
+        if (queue.events.length > MAX_WAITING_STREAM_EVENTS) dropWaitingEvents(agentId, queue);
       } else {
-        pendingByAgentId.set(agentId, [event]);
+        queues.set(agentId, { events: [event], askedAfter: null });
       }
       scheduleFlush();
     },
     flush,
     flushAgent,
+    historyLoaded,
+    hasWaitingEvents: (agentId) => {
+      flushAgent(agentId);
+      return queues.has(agentId);
+    },
+    discardAgent: forgetQueue,
     dispose(options) {
       cancelScheduledFlush();
       if (options?.flush) {
         flush();
-      } else {
-        pendingByAgentId.clear();
       }
+      queues.clear();
     },
   };
+}
+
+function isSameEnd(left: TimelineEnd | null, right: TimelineEnd): boolean {
+  return left?.epoch === right.epoch && left.endSeq === right.endSeq;
 }
 
 interface StreamStatePatch {
@@ -2248,6 +2177,22 @@ function cancelAgentStreamReducerFlush(id: number) {
   clearScheduledReducerFlush(handle);
 }
 
+function deriveLoadedHistoryState(input: {
+  timeline: AgentTimelineState;
+  currentTail: StreamItem[];
+  currentHead: StreamItem[];
+  currentCursor: TimelineCursor | undefined;
+}): LoadedHistoryState {
+  const { timeline, currentTail, currentHead, currentCursor } = input;
+  if (timeline.status === "synced") {
+    return timeline.newer === "available" ? "catching-up" : "current";
+  }
+  if (currentCursor) return "catching-up";
+  // A new chat can already show the prompt it was created with. The daemon's first row follows it.
+  const isEmpty = currentTail.every(isAwaitingDaemonRow) && currentHead.every(isAwaitingDaemonRow);
+  return isEmpty ? "catching-up" : "unplaced";
+}
+
 export function createSessionAgentStreamReducerQueue(
   input: CreateSessionAgentStreamReducerQueueInput,
 ): AgentStreamReducerQueue {
@@ -2258,12 +2203,14 @@ export function createSessionAgentStreamReducerQueue(
     getSnapshot: (agentId) => {
       const session = useSessionStore.getState().sessions[serverId];
       const timeline = selectAgentTimelineState(session, agentId);
+      const currentTail = timeline.status === "cold" ? [] : timeline.items;
+      const currentHead = session?.agentStreamHead.get(agentId) ?? [];
+      const currentCursor = session?.agentTimelineCursor.get(agentId);
       return {
-        currentTail: timeline.status === "cold" ? [] : timeline.items,
-        currentHead: session?.agentStreamHead.get(agentId) ?? [],
-        currentCursor: timeline.status === "synced" ? (timeline.range ?? undefined) : undefined,
-        hasAuthoritativeBaseline: timeline.status === "synced",
-        isDetached: timeline.status === "synced" && timeline.newer === "available",
+        currentTail,
+        currentHead,
+        currentCursor,
+        history: deriveLoadedHistoryState({ timeline, currentTail, currentHead, currentCursor }),
       };
     },
     commit: (agentId, result, events) => {
@@ -2320,13 +2267,7 @@ export function createSessionAgentStreamReducerQueue(
       }
       onCommitted?.(agentId);
     },
-    handleSideEffects: (agentId, sideEffects) => {
-      for (const effect of sideEffects) {
-        if (effect.type === "catch_up") {
-          recoverTimelineGap(agentId, effect.cursor);
-        }
-      }
-    },
+    recoverGap: recoverTimelineGap,
     scheduleFlush: scheduleAgentStreamReducerFlush,
     cancelFlush: cancelAgentStreamReducerFlush,
   });

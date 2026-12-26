@@ -371,9 +371,9 @@ describe("viewed timeline persistence", () => {
         event: {
           type: "timeline",
           provider: "codex",
-          item: { type: "assistant_message", text: "new prompt reply" },
+          item: { type: "assistant_message", text: "after rewind" },
         } as AgentStreamEventPayload,
-        seq: 6,
+        seq: 2,
         epoch: "epoch-2",
         timestamp: new Date("2026-08-26T10:06:00.000Z"),
       });
@@ -592,7 +592,7 @@ describe("viewed timeline persistence", () => {
     owner.dispose();
   });
 
-  it("reopens painted live mutations without persisting authoritative coverage", async () => {
+  it("saves live rows that follow painted history with the range they extend", async () => {
     useSessionStore.getState().initializeSession(SERVER_ID, null);
     let durable: CachedTimeline | undefined = cachedTimeline();
     let pending: CachedTimeline | undefined;
@@ -622,7 +622,10 @@ describe("viewed timeline persistence", () => {
     });
     first.flushStreamAgent(AGENT_ID);
 
-    expect(pending).toMatchObject({ range: null, hasOlder: true });
+    expect(pending).toMatchObject({
+      range: { epoch: "epoch-1", startSeq: 1, endSeq: 5 },
+      hasOlder: true,
+    });
     expect(pending?.items.map((entry) => entry.id)).toEqual(["cached", expect.any(String)]);
     durable = pending;
     first.dispose();
@@ -1078,7 +1081,8 @@ describe("conversation rewind through the owner", () => {
       direction: "tail",
       window: { minSeq: 1, maxSeq: 4, nextSeq: 5 },
     });
-    expect(viewed()).toEqual(["C"]);
+    // C waits for the history it follows.
+    expect(viewed()).toEqual([]);
     expect(outcome).toBe("stale");
 
     owner.applyTimelineResponse({
@@ -3362,7 +3366,9 @@ describe("TimelineReplica synchronous preparation", () => {
       items: [expect.objectContaining({ id: "cached", text: "cached" })],
     });
     expect(replica.readCursor(AGENT_ID)).toEqual({ epoch: "epoch-1", endSeq: 4 });
-    expect(replica.readRange(AGENT_ID)).toEqual({ epoch: "epoch-1", startSeq: 1, endSeq: 4 });
+    expect(
+      useSessionStore.getState().sessions[SERVER_ID]?.agentTimelineCursor.get(AGENT_ID),
+    ).toEqual({ epoch: "epoch-1", startSeq: 1, endSeq: 4 });
 
     prepareAgentDone.resolve();
     await preparation;
@@ -3456,7 +3462,9 @@ describe("TimelineReplica synchronous preparation", () => {
       status: "painted",
       items: [expect.objectContaining({ id: "cached", text: "cached" })],
     });
-    expect(replica.readRange(AGENT_ID)).toEqual({ epoch: "epoch-1", startSeq: 1, endSeq: 4 });
+    expect(
+      useSessionStore.getState().sessions[SERVER_ID]?.agentTimelineCursor.get(AGENT_ID),
+    ).toEqual({ epoch: "epoch-1", startSeq: 1, endSeq: 4 });
   });
 
   it("skips readTimelineSync when the timeline is already synced", async () => {
@@ -3508,7 +3516,9 @@ describe("TimelineReplica synchronous preparation", () => {
       items: [expect.objectContaining({ id: "display", text: "display" })],
     });
     expect(replica.readCursor(AGENT_ID)).toBeUndefined();
-    expect(replica.readRange(AGENT_ID)).toBeUndefined();
+    expect(
+      useSessionStore.getState().sessions[SERVER_ID]?.agentTimelineCursor.get(AGENT_ID),
+    ).toBeUndefined();
     await preparation;
   });
 
@@ -3537,7 +3547,9 @@ describe("TimelineReplica synchronous preparation", () => {
       status: "painted",
       items: [expect.objectContaining({ id: "cached", text: "cached" })],
     });
-    expect(replica.readRange(AGENT_ID)).toEqual({ epoch: "epoch-1", startSeq: 1, endSeq: 4 });
+    expect(
+      useSessionStore.getState().sessions[SERVER_ID]?.agentTimelineCursor.get(AGENT_ID),
+    ).toEqual({ epoch: "epoch-1", startSeq: 1, endSeq: 4 });
     expect(useSessionStore.getState().sessions[SERVER_ID]?.agentStreamHead.get(AGENT_ID)).toEqual([
       expect.objectContaining({ id: "live", text: "live" }),
     ]);
@@ -3667,7 +3679,7 @@ describe("tail fetch for a chat with no cached history", () => {
       await expect.poll(() => outcomes).toEqual(["applied", "applied"]);
       expect(requests).toMatchObject([
         { direction: "tail" },
-        { direction: "after", cursor: { epoch: "epoch-1", seq: 3 } },
+        { direction: "after", cursor: { epoch: "epoch-1", seq: 4 } },
       ]);
       expect(owner.getAgentTimelineStatus(AGENT_ID)).toBe("ready");
       expect(shownAssistantTexts()).toEqual(["reply 1", "reply 2", "reply 3", "reply 4"]);

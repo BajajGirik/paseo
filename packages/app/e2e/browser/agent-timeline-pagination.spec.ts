@@ -268,12 +268,10 @@ test.describe("Agent timeline pagination", () => {
       await reloadAgentTimelineFromPersistedReplica(page, agent);
       await hydration.waitForDelayedResponse();
       const livePrompt = await sendLiveTurnBeforeHydration(agent);
-      await expectTimelinePromptVisible(page, livePrompt);
+      await expectTimelinePromptNotMounted(page, livePrompt);
 
       hydration.release();
-      await hydration.waitForDelayedCatchUp();
       await expectTimelinePromptVisible(page, livePrompt);
-      hydration.releaseCatchUp();
       await scrollTimelineUntilOlderHistoryIsReachable(page, agent.oldestPrompt);
       await expectTimelinePromptVisible(page, agent.oldestPrompt);
       await scrollTimelineToNewestLoadedEdge(page);

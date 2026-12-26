@@ -308,3 +308,10 @@ export async function expectScrollStaysFixed(
     ).toBeLessThanOrEqual(baseline.offsetY + tolerancePx);
   }
 }
+
+/** Newer rows arrived under the reader, so a fixed viewport is not a chat that stopped growing. */
+export async function expectChatGrewBelow(page: Page, baseline: ScrollMetrics): Promise<void> {
+  await expect
+    .poll(async () => (await readScrollMetrics(page)).contentHeight)
+    .toBeGreaterThan(baseline.contentHeight);
+}

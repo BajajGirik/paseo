@@ -18,6 +18,22 @@ export async function awaitAssistantMessage(page: Page, hasText?: string | RegEx
   await expect(target).toBeVisible({ timeout: 30_000 });
 }
 
+/** Lets the rows already received reach the screen first, so a late paint cannot pass. */
+export async function expectNoReplyShown(page: Page): Promise<void> {
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
+  await expect(page.getByTestId("assistant-message")).toHaveCount(0);
+}
+
+export async function expectReplyStartsWith(page: Page, beginning: string): Promise<void> {
+  await expect
+    .poll(async () => (await page.getByTestId("assistant-message").allInnerTexts())[0], {
+      timeout: 30_000,
+    })
+    .toMatch(new RegExp(`^${beginning}`));
+}
+
 export async function awaitToolCall(page: Page, toolName: string | RegExp): Promise<void> {
   await expect(
     page.getByTestId("tool-call-badge").filter({ hasText: toolName }).first(),

@@ -347,13 +347,12 @@ describe("detached timeline windows", () => {
       currentTail,
       currentHead: [],
       currentCursor: { epoch: "epoch-1", startSeq: 1, endSeq: 40 },
-      hasAuthoritativeBaseline: true,
-      isDetached: true,
+      history: "catching-up",
     });
 
     expect(result.tail).toBe(currentTail);
     expect(result.changedTail).toBe(false);
-    expect(result.sideEffects).toEqual([]);
+    expect(result.missingAfter).toBeNull();
   });
 });
 
@@ -568,7 +567,7 @@ describe("processTimelineResponse", () => {
     expect(result.cursor).toEqual({ epoch: "epoch-2", startSeq: 1, endSeq: 1 });
   });
 
-  it("replaces destructively when the same epoch rewinds behind the local cursor", () => {
+  it("keeps loaded history when a tail page ends behind the local cursor", () => {
     const result = processTimelineResponse({
       ...baseTimelineInput,
       currentTail: [makeAssistantItem("future history", "future-history")],
@@ -579,12 +578,12 @@ describe("processTimelineResponse", () => {
         window: { minSeq: 1, maxSeq: 10, nextSeq: 11 },
         startCursor: { seq: 1 },
         endCursor: { seq: 10 },
-        entries: [makeTimelineEntry(10, "rewound history")],
+        entries: [makeTimelineEntry(10, "older snapshot")],
       },
     });
 
-    expect(getAssistantTexts(result.tail)).toEqual(["rewound history"]);
-    expect(result.cursor).toEqual({ epoch: "epoch-1", startSeq: 1, endSeq: 10 });
+    expect(getAssistantTexts(result.tail)).toEqual(["future history"]);
+    expect(result.cursorChanged).toBe(false);
   });
 
   it("preserves the canonical end cursor on a projected assistant message", () => {
@@ -1951,6 +1950,7 @@ describe("processTimelineResponse", () => {
         {
           ...makeAssistantItem("Hel", "answer-1"),
           messageId: "answer-1",
+          timelineCursor: { epoch: "epoch-1", seq: 2, anchorSeq: 2 },
         },
       ],
       currentCursor: { epoch: "epoch-1", startSeq: 1, endSeq: 2 },
@@ -2016,7 +2016,7 @@ describe("processTimelineResponse", () => {
     ).toEqual(["new prompt", "Live response"]);
   });
 
-  it("keeps an active assistant head live when an incremental fetch accepts same-turn assistant text", () => {
+  it("continues a streaming reply when an incremental fetch accepts same-turn assistant text", () => {
     const existingCursor: TimelineCursor = {
       epoch: "epoch-1",
       startSeq: 1,
@@ -2035,8 +2035,7 @@ describe("processTimelineResponse", () => {
       },
     });
 
-    expect(getAssistantTexts(result.tail)).toEqual([]);
-    expect(getAssistantTexts(result.head)).toEqual(["This is a paragraph"]);
+    expect(getAssistantTexts([...result.tail, ...result.head])).toEqual(["This is a paragraph"]);
     expect(result.cursor).toEqual({
       epoch: "epoch-1",
       startSeq: 1,
@@ -2096,7 +2095,12 @@ describe("processTimelineResponse", () => {
   it("reconciles an identified projection with an overlapping anonymous live prefix", () => {
     const result = processTimelineResponse({
       ...baseTimelineInput,
-      currentHead: [makeAssistantItem("Hel")],
+      currentHead: [
+        {
+          ...makeAssistantItem("Hel"),
+          timelineCursor: { epoch: "epoch-1", seq: 2, anchorSeq: 2 },
+        },
+      ],
       currentCursor: { epoch: "epoch-1", startSeq: 1, endSeq: 2 },
       payload: {
         ...baseTimelineInput.payload,
@@ -3276,7 +3280,12 @@ describe("processTimelineResponse", () => {
       startSeq: 1,
       endSeq: 3,
     };
-    const currentHead = [makeAssistantItem("ABC")];
+    const currentHead = [
+      {
+        ...makeAssistantItem("ABC"),
+        timelineCursor: { epoch: "epoch-1", seq: 3, anchorSeq: 1 },
+      },
+    ];
 
     const result = processTimelineResponse({
       ...baseTimelineInput,
@@ -4746,7 +4755,8 @@ describe("processAgentStreamEvents", () => {
       startSeq: 1,
       endSeq: 2,
     } satisfies TimelineCursor);
-    expect(result.sideEffects).toEqual([]);
+    expect(result.waiting).toEqual([]);
+    expect(result.missingAfter).toBeNull();
   });
 
   it("keeps matching assistant message ids in the live head", () => {
@@ -5060,8 +5070,9 @@ describe("processAgentStreamEvents", () => {
       },
     });
 
-    expect(getAssistantTexts(initTailHydration.tail)).toEqual([]);
-    expect(getAssistantTexts(initTailHydration.head)).toEqual([seq186Text]);
+    expect(getAssistantTexts([...initTailHydration.tail, ...initTailHydration.head])).toEqual([
+      seq186Text,
+    ]);
 
     const liveSeq187 = processAgentStreamEvent({
       ...baseStreamInput,
@@ -5178,7 +5189,7 @@ describe("createAgentStreamReducerQueue", () => {
           cursorEndSeq: result.cursor?.endSeq ?? null,
         });
       },
-      handleSideEffects: () => {},
+      recoverGap: () => {},
       scheduleFlush: scheduler.schedule,
       cancelFlush: scheduler.cancel,
     });
@@ -5215,7 +5226,7 @@ describe("createAgentStreamReducerQueue", () => {
           `${agentId}:${result.head[0]?.kind === "assistant_message" ? result.head[0].text : ""}`,
         );
       },
-      handleSideEffects: () => {},
+      recoverGap: () => {},
       scheduleFlush: scheduler.schedule,
       cancelFlush: scheduler.cancel,
     });
@@ -5244,7 +5255,7 @@ describe("createAgentStreamReducerQueue", () => {
         currentHead = result.head;
         currentCursor = result.cursor ?? undefined;
       },
-      handleSideEffects: () => {},
+      recoverGap: () => {},
       scheduleFlush: scheduler.schedule,
       cancelFlush: scheduler.cancel,
     });
@@ -5293,7 +5304,7 @@ describe("createAgentStreamReducerQueue", () => {
           `${agentId}:${result.head[0]?.kind === "assistant_message" ? result.head[0].text : ""}`,
         );
       },
-      handleSideEffects: () => {},
+      recoverGap: () => {},
       scheduleFlush: scheduler.schedule,
       cancelFlush: scheduler.cancel,
     });
@@ -5345,13 +5356,12 @@ describe("conversation rewind", () => {
       currentTail: state.tail,
       currentHead: state.head,
       currentCursor: state.cursor,
-      hasAuthoritativeBaseline: true,
     });
     return {
       tail: result.tail,
       head: result.head,
       cursor: result.cursor ?? state.cursor,
-      sideEffects: result.sideEffects,
+      missingAfter: result.missingAfter,
     };
   }
 
@@ -5385,7 +5395,7 @@ describe("conversation rewind", () => {
     expect(rewound.tail[0]).toBe(promptA);
     expect(rewound.tail[1]).toBe(replyA);
     expect(rewound.cursor).toMatchObject({ epoch: "epoch-1", startSeq: 1, endSeq: 7 });
-    expect(rewound.sideEffects).toEqual([]);
+    expect(rewound.missingAfter).toBeNull();
   });
 
   it("ignores a duplicate rewind so C is not retired", () => {
@@ -5490,9 +5500,7 @@ describe("conversation rewind", () => {
     const gapped = live(loaded, [rewindEvent({ seq: 9, retireFromSeq: 3 })]);
 
     expect(conversation(gapped)).toEqual(["A", "reply A", "B", "reply B"]);
-    expect(gapped.sideEffects).toEqual([
-      { type: "catch_up", cursor: { epoch: "epoch-1", endSeq: 4 } },
-    ]);
+    expect(gapped.missingAfter).toEqual({ epoch: "epoch-1", endSeq: 4 });
   });
 
   it("keeps an A row whose late update carries a seq inside B's range", () => {
@@ -5549,21 +5557,20 @@ describe("conversation rewind", () => {
     expect(conversation(rewound)).toEqual(["A", "tool_call"]);
   });
 
-  it("keeps C from the live overlay when the first page brings the retirement C followed", () => {
-    const overlay = processAgentStreamEvents({
+  it("shows C, which arrived live first, after the page with the retirement C followed", () => {
+    const beforeHistory = processAgentStreamEvents({
       events: [rewindEvent(rewindB), ...promptC],
       currentTail: [],
       currentHead: [],
       currentCursor: undefined,
-      hasAuthoritativeBaseline: false,
+      history: "catching-up",
     });
+    expect(conversation(beforeHistory)).toEqual([]);
 
     const initialized = processTimelineResponse({
       ...baseTimelineInput,
       isInitializing: true,
       hasActiveInitDeferred: true,
-      currentTail: overlay.tail,
-      currentHead: overlay.head,
       payload: {
         ...baseTimelineInput.payload,
         direction: "tail",
@@ -5574,8 +5581,15 @@ describe("conversation rewind", () => {
         retirements: [rewindB],
       },
     });
+    const continued = processAgentStreamEvents({
+      events: beforeHistory.waiting,
+      currentTail: initialized.tail,
+      currentHead: initialized.head,
+      currentCursor: initialized.cursor ?? undefined,
+      history: "current",
+    });
 
-    expect(conversation(initialized)).toEqual(["A", "reply A", "C", "reply C"]);
+    expect(conversation(continued)).toEqual(["A", "reply A", "C", "reply C"]);
   });
 });
 
@@ -5982,7 +5996,6 @@ describe("turn metrics", () => {
       currentTail: [],
       currentHead: [],
       currentCursor: { epoch: "epoch-1", startSeq: 0, endSeq: 0 },
-      hasAuthoritativeBaseline: true,
     });
 
     expect(metricsByKind([...result.tail, ...result.head])).toEqual([

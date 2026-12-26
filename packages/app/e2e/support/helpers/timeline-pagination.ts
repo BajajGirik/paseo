@@ -7,7 +7,6 @@ import {
   holdDaemonHydration,
   holdAgentOlderTimelinePages,
   type AgentTimelineResponseGate,
-  type BootstrapTimelineGate,
   type OlderTimelinePagesGate,
   type OlderTimelinePagesOptions,
 } from "./agent-timeline-gate";
@@ -591,7 +590,7 @@ export async function expectTimelineAtHistoryStart(page: Page): Promise<void> {
 export async function holdBootstrapTimelinePage(
   page: Page,
   agent: LongTimelineAgent,
-): Promise<BootstrapTimelineGate> {
+): Promise<AgentTimelineResponseGate> {
   return delayAgentBootstrapTailResponse(page, agent.agentId);
 }
 

@@ -1996,6 +1996,9 @@ export const useSessionStore = create<SessionStore>()(
           if (!session) return prev;
           const committed = commitSessionFields(prev, serverId, {
             agentTimelineHasNewer: withEntry(session.agentTimelineHasNewer, agentId, state.newer),
+            agentAuthoritativeHistoryApplied: state.synchronized
+              ? withEntry(session.agentAuthoritativeHistoryApplied, agentId, true)
+              : session.agentAuthoritativeHistoryApplied,
             agentHistorySyncGeneration: withEntry(
               session.agentHistorySyncGeneration,
               agentId,
