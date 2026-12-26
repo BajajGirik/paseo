@@ -1059,6 +1059,10 @@ function resolveOlderTimelineAvailability(input: {
   currentCursor: TimelineCursor | undefined;
 }): TimelinePathResult["older"] {
   const { payload, cursor, currentCursor } = input;
+  // The first page of an empty chat is the only one that knows whether older turns exist.
+  if (payload.direction === "tail" && !currentCursor) {
+    return payload.hasOlder ? "available" : "none";
+  }
   if (
     payload.direction !== "before" ||
     !cursor ||

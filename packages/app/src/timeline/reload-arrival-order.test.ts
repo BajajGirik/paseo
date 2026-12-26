@@ -474,6 +474,29 @@ describe("a catch-up of two pages", () => {
   });
 });
 
+describe("a long absence", () => {
+  it("offers the older turns when the chat was empty before the connection dropped", async () => {
+    const daemon = new DaemonHistory();
+    await openCurrentChat(daemon);
+    device.reconnect();
+    daemon.record(prompt("go"), reply("one", "m1"), prompt("again"), reply("two", "m2"));
+
+    const latest = await device.nextRead();
+    const history = daemon.page(latest.request);
+    latest.deliver({
+      ...history,
+      entries: history.entries.filter((entry) => entry.seqStart >= 3),
+      startCursor: { epoch: EPOCH, seq: 3 },
+      hasOlder: true,
+    });
+    await device.settle(daemon);
+
+    expect(device.shown()).toEqual(["prompt: again", "reply(m2): two"]);
+    expect(device.timeline()).toMatchObject({ status: "synced", older: "available" });
+    expect(device.saved?.hasOlder).toBe(true);
+  });
+});
+
 describe("a read that does not answer normally", () => {
   /** A current chat, then a gap in its live rows: row 3 never arrived, row 4 did. */
   async function openChatWithGap(daemon: DaemonHistory): Promise<PendingRead> {
