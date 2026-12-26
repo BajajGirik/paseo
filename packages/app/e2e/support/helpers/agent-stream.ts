@@ -18,11 +18,18 @@ export async function awaitAssistantMessage(page: Page, hasText?: string | RegEx
   await expect(target).toBeVisible({ timeout: 30_000 });
 }
 
-/** Lets the rows already received reach the screen first, so a late paint cannot pass. */
-export async function expectNoReplyShown(page: Page): Promise<void> {
+/** Lets the rows the page already received reach the screen. */
+export async function waitForNextPaint(page: Page): Promise<void> {
   await page.evaluate(
-    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    () =>
+      new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      }),
   );
+}
+
+export async function expectNoReplyShown(page: Page): Promise<void> {
+  await waitForNextPaint(page);
   await expect(page.getByTestId("assistant-message")).toHaveCount(0);
 }
 

@@ -1334,15 +1334,14 @@ function findContinuedAssistantIndex(
     : -1;
 }
 
-// Without a message ID, only the turn tells whether a chunk continues a reply. The daemon merges
-// its rows by the same rule.
-function continuesReply(
+/** Whether a row belongs to the reply before it. The daemon merges its rows by the same rule. */
+export function continuesReply(
   last: StreamItem | undefined,
   messageId: string | undefined,
   turnId: string | undefined,
 ): last is AssistantMessageItem {
   if (last?.kind !== "assistant_message") return false;
-  return messageId === undefined ? last.turnId === turnId : last.messageId === messageId;
+  return last.turnId === turnId && (messageId === undefined || last.messageId === messageId);
 }
 
 function findExtendableAssistantIndex(

@@ -6,6 +6,7 @@ import {
   reloadSpokenTimeline,
   expectSpokenTimelinePrompt,
   sendSpokenTimelinePrompt,
+  expectLivePromptWaits,
   expectStableHistoryStartGutter,
   expectTimelineAtHistoryStart,
   expectTimelinePromptCentered,
@@ -268,7 +269,7 @@ test.describe("Agent timeline pagination", () => {
       await reloadAgentTimelineFromPersistedReplica(page, agent);
       await hydration.waitForDelayedResponse();
       const livePrompt = await sendLiveTurnBeforeHydration(agent);
-      await expectTimelinePromptNotMounted(page, livePrompt);
+      await expectLivePromptWaits(page, hydration, livePrompt);
 
       hydration.release();
       await expectTimelinePromptVisible(page, livePrompt);

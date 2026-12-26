@@ -17,6 +17,8 @@ interface CreatedAgentTimelineGate {
 export interface AgentTimelineResponseGate {
   release(): void;
   waitForDelayedResponse(): Promise<void>;
+  /** Resolves once the page received a prompt of this agent as a live row. */
+  waitForLivePrompt(): Promise<void>;
 }
 
 export interface OlderTimelinePagesGate {
@@ -259,17 +261,18 @@ export async function holdRewindCompletion(
   };
 }
 
-function isLiveReplyChunk(
-  message: Record<string, unknown> | null,
+type SessionMessageReaders = Awaited<ReturnType<typeof loadSessionMessageReaders>>;
+
+function isLiveRow(
+  message: ReturnType<SessionMessageReaders["server"]>,
   agentId: string | null,
+  itemType: "assistant_message" | "user_message",
 ): boolean {
-  if (message?.type !== "agent_stream") return false;
-  const payload = getPayload(message);
-  const event = payload?.event as { type?: unknown; item?: { type?: unknown } } | undefined;
   return (
-    payload?.agentId === agentId &&
-    event?.type === "timeline" &&
-    event.item?.type === "assistant_message"
+    message?.type === "agent_stream" &&
+    message.payload.agentId === agentId &&
+    message.payload.event.type === "timeline" &&
+    message.payload.event.item.type === itemType
   );
 }
 
@@ -322,7 +325,7 @@ export async function delayCreatedAgentInitialTailResponse(
         resolveCreatedAgent?.(createdId);
       }
 
-      if (isLiveReplyChunk(getSessionMessage(message), createdAgentId)) liveReplyChunks += 1;
+      if (isLiveRow(sessionMessage, createdAgentId, "assistant_message")) liveReplyChunks += 1;
 
       if (sessionMessage?.type === "fetch_agent_timeline_response") {
         const agentId = sessionMessage.payload.agentId;
@@ -477,6 +480,8 @@ async function delayAgentTimelineResponse(
   agentId: string,
   direction: "before" | "tail",
 ): Promise<AgentTimelineResponseGate> {
+  const frames = await loadSessionMessageReaders();
+  const livePrompt = Promise.withResolvers<void>();
   let releaseRequested = false;
   let delayedResponseSeen = false;
   const delayedForwards: Array<() => void> = [];
@@ -491,13 +496,13 @@ async function delayAgentTimelineResponse(
       server.send(message);
     });
     server.onMessage((message) => {
-      const sessionMessage = getSessionMessage(message);
-      const payload = sessionMessage ? getPayload(sessionMessage) : null;
+      const sessionMessage = frames.server(message);
+      if (isLiveRow(sessionMessage, agentId, "user_message")) livePrompt.resolve();
       if (
         !delayedResponseSeen &&
         sessionMessage?.type === "fetch_agent_timeline_response" &&
-        payload?.agentId === agentId &&
-        payload.direction === direction
+        sessionMessage.payload.agentId === agentId &&
+        sessionMessage.payload.direction === direction
       ) {
         delayedResponseSeen = true;
         resolveDelayedResponse?.();
@@ -520,6 +525,7 @@ async function delayAgentTimelineResponse(
       }
     },
     waitForDelayedResponse: () => delayedResponse,
+    waitForLivePrompt: () => livePrompt.promise,
   };
 }
 

@@ -1,4 +1,5 @@
 import { expect, type Page } from "@playwright/test";
+import { waitForNextPaint } from "./agent-stream";
 import type { installDaemonWebSocketGate } from "./daemon-websocket-gate";
 import { seedMockAgentWorkspace, type MockAgentWorkspace } from "./mock-agent";
 import { readReplicaCache } from "./replica-cache-storage";
@@ -196,15 +197,6 @@ export async function answerFreshnessCheck(page: Page, gate: DaemonWebSocketGate
   await expect(page.getByRole("alert").filter({ hasText: "Updating messages" })).toHaveCount(0);
 }
 
-async function waitForNextPaint(page: Page): Promise<void> {
-  await page.evaluate(
-    () =>
-      new Promise<void>((resolve) => {
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-      }),
-  );
-}
-
 export async function hideTabAndReturn(page: Page): Promise<void> {
   await setTabVisibility(page, "hidden");
   await waitForNextPaint(page);
@@ -346,12 +338,13 @@ export async function reloadWithLiveRowsFirst(
   gate: DaemonWebSocketGate,
 ): Promise<void> {
   gate.holdNextClientRequest(TIMELINE_REQUEST);
-  const chunksBeforeReload = gate.getAgentStreamItemCount("assistant_message");
   await page.reload();
   await gate.waitForHeldClientRequest();
+  // The gate also counted the chunks of the page before the reload.
+  const chunksBeforeWait = gate.getAgentStreamItemCount("assistant_message");
   const saved = await assistantMessages(page).allInnerTexts();
   expect(saved).toEqual([expect.stringMatching(/^word0 word1 /)]);
-  await gate.waitForAgentStreamItem("assistant_message", chunksBeforeReload + 5);
+  await gate.waitForAgentStreamItem("assistant_message", chunksBeforeWait + 5);
   await waitForNextPaint(page);
   expect(await assistantMessages(page).allInnerTexts()).toEqual(saved);
   gate.releaseHeldClientRequest();

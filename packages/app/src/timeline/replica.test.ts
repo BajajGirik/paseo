@@ -1,6 +1,7 @@
 import { createStreamPresentation } from "@/agent-stream/presentation";
 import { afterPaintScheduler, type AfterPaintScheduler } from "@/utils/after-paint-scheduler";
 import { createManualAfterPaintScheduler } from "@/test/after-paint";
+import { createTestTimelineOwner } from "@/test/timeline-owner";
 import { DatabaseSync } from "node:sqlite";
 import {
   createSetAgentInitializing,
@@ -113,47 +114,20 @@ function cachedTimeline(): CachedTimeline {
 
 function createOwner(
   storage: TimelineReplicaStorage,
-  applyTurnLiveness: (
-    agentId: string,
-    transitions: readonly TurnLivenessTransition[],
-  ) => void = () => undefined,
-  fetchPage: ViewedTimelineOwnerPorts["fetchPage"] = async () => ({
-    hasNewer: false,
-    endCursor: null,
-    outcome: "applied",
-  }),
-  observe: ViewedTimelineOwnerPorts["observe"] = () => ({
-    ready: Promise.resolve(),
-    release: async () => undefined,
-  }),
+  applyTurnLiveness?: (agentId: string, transitions: readonly TurnLivenessTransition[]) => void,
+  fetchPage?: ViewedTimelineOwnerPorts["fetchPage"],
+  observe?: ViewedTimelineOwnerPorts["observe"],
   checksFreshness = false,
-  afterPaint: AfterPaintScheduler = afterPaintScheduler,
+  afterPaint?: AfterPaintScheduler,
 ): ViewedTimelineOwner {
-  const replica = createTimelineReplica({
+  return createTestTimelineOwner({
     serverId: SERVER_ID,
     storage,
-    prepareAgent: async () => undefined,
-  });
-  return createViewedTimelineOwner({
-    serverId: SERVER_ID,
-    replica,
-    replaceDemandedAgentIds: () => undefined,
     applyTurnLiveness,
-    ports: {
-      afterPaint,
-      canCheckFreshness: () => checksFreshness,
-      observe,
-      readCursor: () => {
-        const session = useSessionStore.getState().sessions[SERVER_ID];
-        const timeline = selectAgentTimelineState(session, AGENT_ID);
-        return timeline.status === "synced" && timeline.range
-          ? { epoch: timeline.range.epoch, endSeq: timeline.range.endSeq }
-          : undefined;
-      },
-      fetchPage,
-      fetchLatestTail: async () => undefined,
-      reportError: () => undefined,
-    },
+    fetchPage,
+    observe,
+    canCheckFreshness: () => checksFreshness,
+    afterPaint,
   });
 }
 
@@ -495,7 +469,12 @@ describe("viewed timeline persistence", () => {
       .poll(() =>
         selectAgentTimelineState(useSessionStore.getState().sessions[SERVER_ID], AGENT_ID),
       )
-      .toEqual({ status: "painted", items: cachedTimeline().items, older: "available" });
+      .toEqual({
+        status: "painted",
+        items: cachedTimeline().items,
+        range: cachedTimeline().range,
+        older: "available",
+      });
     owner.dispose();
   });
 
@@ -696,7 +675,12 @@ describe("viewed timeline persistence", () => {
     expect(replica.readCursor(AGENT_ID)).toEqual({ epoch: "epoch-1", endSeq: 4 });
     expect(
       selectAgentTimelineState(useSessionStore.getState().sessions[SERVER_ID], AGENT_ID),
-    ).toEqual({ status: "painted", items: cachedTimeline().items, older: "available" });
+    ).toEqual({
+      status: "painted",
+      items: cachedTimeline().items,
+      range: cachedTimeline().range,
+      older: "available",
+    });
     expect(useSessionStore.getState().sessions[SERVER_ID]?.agentStreamHead.get(AGENT_ID)).toEqual([
       item("live", "live", 5),
     ]);

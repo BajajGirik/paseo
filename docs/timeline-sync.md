@@ -405,7 +405,8 @@ the middle of a reply returns the whole reply, including the part the chat alrea
 finds that part by `sourceSeqRanges` and puts the whole row in its place, then applies the rest of
 the page through the stream reducer. Match by position only. Text repeats between replies, and one
 message ID can cover several rows: a peer message recorded mid-reply splits the reply in two, and
-both halves keep the ID. Without message IDs, two adjacent replies are one row only within one turn.
+both halves keep the ID. Two adjacent replies are one row only within one turn, on whichever page
+or live row the second one arrives, and never when their message IDs differ.
 
 The daemon stores a compaction as two rows, `loading` and `completed`, with no shared id, so the two
 can arrive on different pages. The client joins a completion to the nearest earlier start in the same

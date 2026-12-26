@@ -220,7 +220,7 @@ class TimelineWorld {
     },
     onCatchUpOwed: () => undefined,
     onCatchUpSettled: () => undefined,
-    hasWaitingEvents: () => this.hasWaitingEvents,
+    flushStreamAgent: () => this.hasWaitingEvents,
     isArchived: () => false,
     isInUse: () => false,
     hiddenTimelineLimit: Number.POSITIVE_INFINITY,

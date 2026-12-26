@@ -1,4 +1,5 @@
 import { expect, type Locator, type TestInfo, type Page } from "@playwright/test";
+import { waitForNextPaint } from "./agent-stream";
 import { seedMockAgentWorkspace, type MockAgentWorkspace } from "./mock-agent";
 import { waitForDisplayOnlyTimelineCache } from "./replica-cache-storage";
 import {
@@ -348,6 +349,17 @@ export async function expectTimelinePromptCentered(page: Page, prompt: string): 
 export async function expectTimelinePromptNotMounted(page: Page, prompt: string): Promise<void> {
   const timeline = page.locator('[data-testid="agent-chat-scroll"]:visible').first();
   await expect(timeline.getByText(prompt, { exact: true })).toHaveCount(0);
+}
+
+/** The page received the prompt live, but rows before it are still missing. */
+export async function expectLivePromptWaits(
+  page: Page,
+  hydration: AgentTimelineResponseGate,
+  prompt: string,
+): Promise<void> {
+  await hydration.waitForLivePrompt();
+  await waitForNextPaint(page);
+  await expectTimelinePromptNotMounted(page, prompt);
 }
 
 export async function makeLoadedTimelineFitViewport(page: Page): Promise<void> {

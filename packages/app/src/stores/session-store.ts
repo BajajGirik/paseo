@@ -495,16 +495,18 @@ export interface AgentTimelineRewind {
   seq: number;
 }
 
-export type AgentTimelineState =
-  | { status: "cold" }
-  | { status: "painted"; items: StreamItem[]; older: "available" | "none" }
-  | {
-      status: "synced";
-      items: StreamItem[];
-      range: AgentTimelineCursorState | null;
-      older: "available" | "none";
-      newer: "available" | "none";
-    };
+/** What of the daemon's history is loaded. A live row can start `range` before the first page. */
+interface AgentTimelineCoverage {
+  range: AgentTimelineCursorState | null;
+  older: "available" | "none";
+}
+
+export type AgentTimelineState = AgentTimelineCoverage &
+  (
+    | { status: "cold" }
+    | { status: "painted"; items: StreamItem[] }
+    | { status: "synced"; items: StreamItem[]; newer: "available" | "none" }
+  );
 
 /** The agent's cached history has been read, so a cold timeline now waits on the host. */
 export function hasRestoredCachedTimeline(
@@ -541,19 +543,22 @@ export function selectAgentTimelineState(
   session: SessionState | undefined,
   agentId: string,
 ): AgentTimelineState {
-  if (!session) return { status: "cold" };
+  if (!session) return { status: "cold", range: null, older: "none" };
   const items = session.agentStreamTail.get(agentId) ?? [];
-  const older = session.agentTimelineHasOlder.get(agentId) === true ? "available" : "none";
+  const coverage: AgentTimelineCoverage = {
+    range: session.agentTimelineCursor.get(agentId) ?? null,
+    older: session.agentTimelineHasOlder.get(agentId) === true ? "available" : "none",
+  };
   if (session.agentAuthoritativeHistoryApplied.get(agentId) === true) {
     return {
       status: "synced",
+      ...coverage,
       items,
-      range: session.agentTimelineCursor.get(agentId) ?? null,
-      older,
       newer: session.agentTimelineHasNewer.get(agentId) === true ? "available" : "none",
     };
   }
-  return items.length > 0 ? { status: "painted", items, older } : { status: "cold" };
+  if (items.length === 0) return { status: "cold", ...coverage };
+  return { status: "painted", ...coverage, items };
 }
 
 /** Text of the loaded user messages, newest first, with back-to-back repeats collapsed. */

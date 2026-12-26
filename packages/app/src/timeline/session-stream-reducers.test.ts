@@ -6051,7 +6051,7 @@ describe("turn metrics", () => {
   });
 });
 
-describe("compaction pairing", () => {
+describe("history that loads in parts", () => {
   interface Loaded {
     tail: StreamItem[];
     head: StreamItem[];
@@ -6149,6 +6149,31 @@ describe("compaction pairing", () => {
     const loaded = receivePage(receivePage(nothingLoaded, "tail", newest), "before", older);
 
     expect(compactionRows(loaded)).toEqual([{ status: "completed", anchorSeq: 5, seq: 8 }]);
+  });
+
+  describe.each([
+    ["without message IDs", undefined],
+    ["with one message ID", "message-1"],
+  ])("replies of two turns next to each other, %s", (_name, messageId) => {
+    const reply = (seq: number, text: string, turnId: string): TimelineResponseEntry => ({
+      ...makeTimelineEntry(seq, text),
+      item: { type: "assistant_message", text, ...(messageId ? { messageId } : {}) },
+      turnId,
+    });
+    const first = reply(1, "Done checking", "a");
+    const second = reply(2, "Done", "b");
+    const texts = (loaded: Loaded) => getAssistantTexts([...loaded.tail, ...loaded.head]);
+
+    it("stay apart when the older one loads later", () => {
+      const newest = receivePage(nothingLoaded, "tail", [second]);
+      expect(texts(receivePage(newest, "before", [first]))).toEqual(["Done checking", "Done"]);
+    });
+
+    it("stay apart when the newer one arrives on a page or live", () => {
+      const loaded = receivePage(nothingLoaded, "tail", [first]);
+      expect(texts(receivePage(loaded, "after", [second]))).toEqual(["Done checking", "Done"]);
+      expect(texts(receiveLive(loaded, second))).toEqual(["Done checking", "Done"]);
+    });
   });
 
   it("pairs a live completion with a start that loads later", () => {

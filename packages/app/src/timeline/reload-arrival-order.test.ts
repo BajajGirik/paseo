@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import type { AgentStreamEventPayload } from "@getpaseo/protocol/messages";
@@ -8,29 +8,24 @@ import {
 } from "@/hooks/use-agent-initialization";
 import type { CachedTimeline } from "@/runtime/replica-cache";
 import { selectAgentTimelineState, useSessionStore } from "@/stores/session-store";
+import { createTestTimelineOwner } from "@/test/timeline-owner";
 import type { StreamItem } from "@/types/stream";
-import { afterPaintScheduler } from "@/utils/after-paint-scheduler";
 import { type AgentStreamReducerEvent, MAX_WAITING_STREAM_EVENTS } from "./session-stream-reducers";
 import {
   planTimelineTailFetch,
   type ProjectedTimelineForwardFetchPlan,
 } from "./timeline-sync-plan";
-import {
-  createTimelineReplica,
-  createViewedTimelineOwner,
-  type TimelinePageResult,
-  type TimelineResponseApplyOptions,
-  type TimelineResponsePayload,
-  type ViewedTimelineOwner,
+import type {
+  TimelinePageResult,
+  TimelineResponseApplyOptions,
+  TimelineResponsePayload,
+  ViewedTimelineOwner,
 } from "./viewed-timeline-sync";
 
 const SERVER_ID = "arrival-order-host";
 const AGENT_ID = "agent-1";
 const EPOCH = "epoch-1";
 const START = Date.parse("2026-12-24T10:00:00.000Z");
-
-type Row = Pick<TimelineResponsePayload["entries"][number], "item" | "turnId"> & { seq: number };
-type Entry = TimelineResponsePayload["entries"][number];
 
 const at = (seq: number) => new Date(START + seq * 1000);
 const prompt = (text: string): AgentTimelineItem => ({
@@ -54,23 +49,42 @@ const tool = (callId: string): AgentTimelineItem => ({
   detail: { type: "read", filePath: "/tmp/file.ts" },
 });
 
-function continues(previous: Entry, row: Row): boolean {
-  if (previous.turnId !== row.turnId || previous.seqEnd + 1 !== row.seq) return false;
-  if (previous.item.type === "reasoning") return row.item.type === "reasoning";
-  return (
-    previous.item.type === "assistant_message" &&
-    row.item.type === "assistant_message" &&
-    (row.item.messageId === undefined || row.item.messageId === previous.item.messageId)
-  );
+interface DaemonProjection {
+  append(row: {
+    seq: number;
+    timestamp: string;
+    provider: string;
+    turnId: string;
+    item: AgentTimelineItem;
+  }): void;
+  retire(retirement: { seq: number; retireFromSeq: number }): void;
+  selectPage(
+    input: Pick<ProjectedTimelineForwardFetchPlan, "direction" | "limit" | "wholeTurns"> & {
+      cursorSeq: number | undefined;
+      bounds: { minSeq: number; maxSeq: number };
+    },
+  ): Pick<TimelineResponsePayload, "entries" | "hasOlder" | "hasNewer" | "retirements"> & {
+    startSeq: number | null;
+    endSeq: number | null;
+  };
 }
 
-/** The daemon's side: one stored row per chunk, read back as merged rows. */
+// The daemon's own rules decide which rows a page holds and how they merge. A plain import would
+// typecheck most of the server under the app's settings, which it does not pass.
+const { TimelineProjection } = await vi.importActual<{
+  TimelineProjection: new () => DaemonProjection;
+}>("../../../server/src/server/agent/timeline-projection");
+
+/** The daemon's side: every row it stored, and the page it answers a read with at that moment. */
 class DaemonHistory {
-  private readonly rows: Row[] = [];
+  private readonly projection = new TimelineProjection();
+  private readonly events: AgentStreamReducerEvent[] = [];
   private turnId = "turn-1";
 
-  get end(): number {
-    return this.rows.length;
+  private store(event: AgentStreamReducerEvent["event"]): number {
+    const seq = this.events.length + 1;
+    this.events.push({ event, seq, epoch: EPOCH, timestamp: at(seq) });
+    return seq;
   }
 
   startTurn(turnId: string): void {
@@ -78,33 +92,36 @@ class DaemonHistory {
   }
 
   record(...items: AgentTimelineItem[]): void {
-    for (const item of items) this.rows.push({ seq: this.end + 1, item, turnId: this.turnId });
+    const { turnId } = this;
+    for (const item of items) {
+      const seq = this.store({ type: "timeline", provider: "claude", turnId, item });
+      const timestamp = at(seq).toISOString();
+      this.projection.append({ seq, item, turnId, provider: "claude", timestamp });
+    }
   }
 
-  live(seq: number): AgentStreamReducerEvent {
-    const { item, turnId } = this.rows[seq - 1]!;
-    return {
-      event: { type: "timeline", provider: "claude", turnId, item } as AgentStreamEventPayload,
-      seq,
-      epoch: EPOCH,
-      timestamp: at(seq),
-    };
+  rewind(retireFromSeq: number): void {
+    const seq = this.store({ type: "rewind", retireFromSeq });
+    this.projection.retire({ seq, retireFromSeq });
   }
 
-  /** What the daemon answers when it reads its history after storing row `storedEnd`. */
-  page(
-    request: ProjectedTimelineForwardFetchPlan,
-    options: { storedEnd?: number; pageEnd?: number } = {},
-  ): TimelineResponsePayload {
-    const maxSeq = options.storedEnd ?? this.end;
-    const limit = options.pageEnd ?? maxSeq;
-    const after = request.direction === "after" ? request.cursor.seq : 0;
-    const entries = this.project(maxSeq).filter(
-      (entry) => entry.seqEnd > after && entry.seqStart <= limit,
-    );
-    // Rows are never cut, so a page ends with its last row.
-    const pageEnd = Math.max(limit, ...entries.map((entry) => entry.seqEnd));
+  /** The stored rows as the daemon streams them. */
+  live(...seqs: number[]): AgentStreamReducerEvent[] {
+    return seqs.map((seq) => this.events[seq - 1]!);
+  }
+
+  page(request: ProjectedTimelineForwardFetchPlan, limit = request.limit): TimelineResponsePayload {
+    const maxSeq = this.events.length;
+    const minSeq = Math.min(1, maxSeq);
+    const cursorSeq = request.direction === "after" ? request.cursor.seq : undefined;
+    const { startSeq, endSeq, ...page } = this.projection.selectPage({
+      ...request,
+      limit,
+      cursorSeq,
+      bounds: { minSeq, maxSeq },
+    });
     return {
+      ...page,
       requestId: "read",
       agentId: AGENT_ID,
       agent: null,
@@ -112,51 +129,13 @@ class DaemonHistory {
       projection: "projected",
       reset: false,
       epoch: EPOCH,
-      window: { minSeq: 1, maxSeq, nextSeq: maxSeq + 1 },
-      startCursor: pageEnd > after ? { epoch: EPOCH, seq: after + 1 } : null,
-      endCursor: pageEnd > after ? { epoch: EPOCH, seq: pageEnd } : null,
-      entries,
+      window: { minSeq, maxSeq, nextSeq: maxSeq + 1 },
+      startCursor: startSeq === null ? null : { epoch: EPOCH, seq: startSeq },
+      endCursor: endSeq === null ? null : { epoch: EPOCH, seq: endSeq },
       error: null,
-      hasNewer: pageEnd < maxSeq,
-      hasOlder: after > 0,
       staleCursor: false,
       gap: false,
     };
-  }
-
-  project(maxSeq = this.end): Entry[] {
-    const entries: Entry[] = [];
-    for (const row of this.rows) {
-      if (row.seq > maxSeq) break;
-      const previous = entries.at(-1);
-      const { item } = row;
-      if (
-        previous &&
-        continues(previous, row) &&
-        "text" in previous.item &&
-        "text" in item &&
-        (item.type === "assistant_message" || item.type === "reasoning")
-      ) {
-        previous.item = {
-          ...previous.item,
-          text: `${previous.item.text}${item.text}`,
-        } as Entry["item"];
-        previous.seqEnd = row.seq;
-        previous.sourceSeqRanges = [{ startSeq: previous.seqStart, endSeq: row.seq }];
-        continue;
-      }
-      entries.push({
-        provider: "claude",
-        item,
-        turnId: row.turnId,
-        timestamp: at(row.seq).toISOString(),
-        seqStart: row.seq,
-        seqEnd: row.seq,
-        sourceSeqRanges: [{ startSeq: row.seq, endSeq: row.seq }],
-        collapsed: [],
-      });
-    }
-    return entries;
   }
 }
 
@@ -183,19 +162,12 @@ function describeItem(item: StreamItem): string {
   return item.kind;
 }
 
-function describeEntry({ item }: Entry): string {
-  if (item.type === "assistant_message") return `reply(${item.messageId ?? "-"}): ${item.text}`;
-  if (item.type === "reasoning") return `thought: ${item.text}`;
-  if (item.type === "user_message") return `prompt: ${item.text}`;
-  if (item.type === "tool_call") return `tool: ${item.callId} ${item.status}`;
-  return item.type;
-}
-
 /** One device: its saved cache outlives the page, which can be reloaded. */
 class Device {
   saved: CachedTimeline | undefined;
   readonly reads: PendingRead[] = [];
-  readonly errors: unknown[] = [];
+  /** Every read asked for, also over connections and pages that are gone. */
+  readCount = 0;
   owner!: ViewedTimelineOwner;
 
   open(): void {
@@ -210,6 +182,7 @@ class Device {
     ): Promise<TimelinePageResult> => {
       const owner = this.owner;
       return new Promise<TimelinePageResult>((resolve, reject) => {
+        this.readCount += 1;
         this.reads.push({
           request,
           deliver: (page) => {
@@ -222,41 +195,24 @@ class Device {
         });
       });
     };
-    this.owner = createViewedTimelineOwner({
+    this.owner = createTestTimelineOwner({
       serverId: SERVER_ID,
-      replica: createTimelineReplica({
-        serverId: SERVER_ID,
-        storage: {
-          readTimeline: async () => this.saved,
-          readTimelineSync: () => this.saved ?? null,
-          commitTimeline: (_serverId, _agentId, timeline) => (this.saved = timeline),
-        },
-        prepareAgent: async () => undefined,
-      }),
-      replaceDemandedAgentIds: () => undefined,
-      applyTurnLiveness: () => undefined,
-      ports: {
-        afterPaint: afterPaintScheduler,
-        canCheckFreshness: () => true,
-        observe: () => ({ ready: Promise.resolve(), release: async () => undefined }),
-        readCursor: () => {
-          const timeline = this.timeline();
-          return timeline.status === "synced" && timeline.range
-            ? { epoch: timeline.range.epoch, endSeq: timeline.range.endSeq }
-            : undefined;
-        },
-        fetchPage: (_agentId, request, options) =>
-          fetchWithAgentInitialization({
-            serverId: SERVER_ID,
-            agentId: AGENT_ID,
-            direction: request.direction,
-            setAgentInitializing,
-            fetch: () => read(request, options),
-          }),
-        fetchLatestTail: async () => {
-          await read(planTimelineTailFetch());
-        },
-        reportError: (error) => this.errors.push(error),
+      storage: {
+        readTimeline: async () => this.saved,
+        readTimelineSync: () => this.saved ?? null,
+        commitTimeline: (_serverId, _agentId, timeline) => (this.saved = timeline),
+      },
+      canCheckFreshness: () => true,
+      fetchPage: (_agentId, request, options) =>
+        fetchWithAgentInitialization({
+          serverId: SERVER_ID,
+          agentId: AGENT_ID,
+          direction: request.direction,
+          setAgentInitializing,
+          fetch: () => read(request, options),
+        }),
+      fetchLatestTail: async () => {
+        await read(planTimelineTailFetch());
       },
     });
     this.owner.setConnected(true);
@@ -284,12 +240,14 @@ class Device {
   }
 
   async nextRead(): Promise<PendingRead> {
-    for (let turn = 0; turn < 50; turn += 1) {
-      const read = this.reads.shift();
-      if (read) return read;
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    }
-    throw new Error("The chat asked for no history");
+    await expect.poll(() => this.reads.length, { interval: 1 }).toBeGreaterThan(0);
+    return this.reads.shift()!;
+  }
+
+  async becomes(status: "ready" | "error"): Promise<void> {
+    await expect
+      .poll(() => this.owner.getAgentTimelineStatus(AGENT_ID), { interval: 1 })
+      .toBe(status);
   }
 
   /** Answers every read the chat still asks for, until it reports itself current. */
@@ -322,21 +280,18 @@ class Device {
 
 let device: Device;
 
-const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
-
 afterEach(() => {
   device.owner.dispose();
   useSessionStore.getState().clearSession(SERVER_ID);
 });
 
-/** Screen and saved copy both equal the daemon's history, each row once under its own ID. */
-function expectDaemonHistory(daemon: DaemonHistory): void {
-  const expected = daemon.project().map(describeEntry);
-  expect(device.shown()).toEqual(expected);
+/** Screen and saved copy both hold exactly these rows, each once under its own ID. */
+function expectChat(rows: string[], endSeq: number): void {
+  expect(device.shown()).toEqual(rows);
   const ids = device.items().map(({ id }) => id);
   expect(new Set(ids).size).toBe(ids.length);
-  expect(device.saved?.items.map(describeItem)).toEqual(expected);
-  expect(device.saved?.range).toMatchObject({ epoch: EPOCH, endSeq: daemon.end });
+  expect(device.saved?.items.map(describeItem)).toEqual(rows);
+  expect(device.saved?.range).toMatchObject({ epoch: EPOCH, endSeq });
 }
 
 /** The chat was open and current up to the daemon's present history. */
@@ -351,15 +306,15 @@ async function openCurrentChat(daemon: DaemonHistory): Promise<void> {
 async function reloadWithLiveRowsFirst(
   daemon: DaemonHistory,
   liveSeqs: number[],
-  rest: AgentTimelineItem[] = [],
+  rest?: { item: AgentTimelineItem; seq: number },
 ): Promise<void> {
   device.reload();
   const catchUp = await device.nextRead();
-  device.live(...liveSeqs.map((seq) => daemon.live(seq)));
+  device.live(...daemon.live(...liveSeqs));
   catchUp.deliver(daemon.page(catchUp.request));
-  for (const item of rest) {
-    daemon.record(item);
-    device.live(daemon.live(daemon.end));
+  if (rest) {
+    daemon.record(rest.item);
+    device.live(...daemon.live(rest.seq));
   }
   device.live(turnEnd());
   await device.settle(daemon);
@@ -373,15 +328,19 @@ describe("reload while a turn streams", () => {
     daemon.record(thought("step 1 "), thought("step 2 "));
     daemon.record(...["one ", "two ", "three ", "four "].map((text) => reply(text, "reply-1")));
 
-    await reloadWithLiveRowsFirst(daemon, [5, 6, 7], [reply("five", "reply-1")]);
+    await reloadWithLiveRowsFirst(daemon, [5, 6, 7], { item: reply("five", "reply-1"), seq: 8 });
 
-    expectDaemonHistory(daemon);
+    expectChat(
+      ["prompt: ask", "thought: step 1 step 2 ", "reply(reply-1): one two three four five"],
+      8,
+    );
   });
 
   it.each([
-    ["with", "reply-1", "reply-2"],
-    ["without", undefined, undefined],
-  ])("shows an identical reply once per turn, %s message IDs (#7917)", async (_name, one, two) => {
+    ["with", "reply-1", "reply-2", ["reply(reply-1): Done.", "reply(reply-2): Done."]],
+    ["without", undefined, undefined, ["reply(-): Done.", "reply(-): Done."]],
+  ])("shows an identical reply once per turn, %s message IDs (#7917)", async (...row) => {
+    const [, one, two, replies] = row;
     const daemon = new DaemonHistory();
     daemon.record(prompt("first"), reply("Done.", one), prompt("second"));
     await openCurrentChat(daemon);
@@ -389,7 +348,7 @@ describe("reload while a turn streams", () => {
 
     await reloadWithLiveRowsFirst(daemon, [5]);
 
-    expectDaemonHistory(daemon);
+    expectChat(["prompt: first", replies[0]!, "prompt: second", replies[1]!], 5);
   });
 
   it("keeps a long reply whole after the turn ends (#7917)", async () => {
@@ -399,9 +358,9 @@ describe("reload while a turn streams", () => {
     daemon.record(thought("thin"), thought("king"));
     daemon.record(reply("beginning ", "reply-1"), reply("middle ", "reply-1"));
 
-    await reloadWithLiveRowsFirst(daemon, [5], [reply("end", "reply-1")]);
+    await reloadWithLiveRowsFirst(daemon, [5], { item: reply("end", "reply-1"), seq: 6 });
 
-    expectDaemonHistory(daemon);
+    expectChat(["prompt: ask", "thought: thinking", "reply(reply-1): beginning middle end"], 6);
   });
 
   it("extends a cached partial reply once (#7089)", async () => {
@@ -412,65 +371,124 @@ describe("reload while a turn streams", () => {
 
     await reloadWithLiveRowsFirst(daemon, [4, 5]);
 
-    expectDaemonHistory(daemon);
+    expectChat(["prompt: ask", "reply(reply-1): one two three four "], 5);
   });
 
   it.each([
-    ["with", "step-77"],
-    ["without", undefined],
-  ])("keeps both halves of a reply an agent message split, %s message IDs", async (_name, id) => {
+    ["with", "step-77", "reply(step-77)"],
+    ["without", undefined, "reply(-)"],
+  ])("keeps both halves of a reply a tool call split, %s message IDs", async (_name, id, shown) => {
     const daemon = new DaemonHistory();
     daemon.record(prompt("ask"));
     await openCurrentChat(daemon);
-    daemon.record(reply("First audit (sync", id), tool("paseo-agent-message:child"));
+    daemon.record(reply("First audit (sync", id), tool("call-1"));
     daemon.record(reply(") is back", id), reply(" with catches.", id));
 
-    await reloadWithLiveRowsFirst(daemon, [4, 5], [thought("next")]);
+    await reloadWithLiveRowsFirst(daemon, [4, 5], { item: thought("next"), seq: 6 });
 
-    expectDaemonHistory(daemon);
+    expectChat(
+      [
+        "prompt: ask",
+        `${shown}: First audit (sync`,
+        "tool: call-1 completed",
+        `${shown}: ) is back with catches.`,
+        "thought: next",
+      ],
+      6,
+    );
   });
 
   it("matches the split reply's live rows when its last reply is blank", async () => {
     const daemon = new DaemonHistory();
     daemon.record(prompt("ask"));
     await openCurrentChat(daemon);
-    daemon.record(reply("first half", "step-77"), tool("paseo-agent-message:child"));
+    daemon.record(reply("first half", "step-77"), tool("call-1"));
     daemon.record(reply(" second half", "step-77"), thought("long"), reply("\n\n\n", "step-84"));
 
     await reloadWithLiveRowsFirst(daemon, [4, 5, 6]);
 
     // A reply with no visible text draws no row, live or on a page.
-    expect(device.shown()).toEqual(daemon.project().map(describeEntry).slice(0, -1));
-    expect(device.saved?.items.map(describeItem)).toEqual(device.shown());
+    expectChat(
+      [
+        "prompt: ask",
+        "reply(step-77): first half",
+        "tool: call-1 completed",
+        "reply(step-77):  second half",
+        "thought: long",
+      ],
+      6,
+    );
   });
 });
 
-describe("a catch-up of two pages", () => {
-  it("keeps two replies without message IDs apart when a turn ends between the pages", async () => {
-    const daemon = new DaemonHistory();
+describe("replies of two turns without message IDs", () => {
+  /** The chat has the first prompt. The first turn's end and the second turn follow. */
+  async function openBeforeSecondTurn(daemon: DaemonHistory): Promise<void> {
     daemon.record(prompt("first"));
     await openCurrentChat(daemon);
     daemon.record(reply("Done checking"));
     daemon.startTurn("turn-2");
-    daemon.record(reply("Do"), reply("ne"));
+    daemon.record(reply("Do"));
+  }
+
+  async function endSecondTurn(daemon: DaemonHistory): Promise<void> {
+    device.live(turnEnd("turn-2"));
+    await device.settle(daemon);
+    expectChat(["prompt: first", "reply(-): Done checking", "reply(-): Done"], 4);
+  }
+
+  it("stay apart when a reload reads both", async () => {
+    const daemon = new DaemonHistory();
+    await openBeforeSecondTurn(daemon);
+    device.reload();
+    const catchUp = await device.nextRead();
+    device.live(...daemon.live(3));
+    catchUp.deliver(daemon.page(catchUp.request));
+    daemon.record(reply("ne"));
+    device.live(turnEnd("turn-1"), ...daemon.live(4));
+    await endSecondTurn(daemon);
+  });
+
+  it("stay apart when a gap is read in two pages", async () => {
+    const daemon = new DaemonHistory();
+    await openBeforeSecondTurn(daemon);
+    daemon.record(reply("ne"));
+    device.live(...daemon.live(4));
+    const firstPage = await device.nextRead();
+    firstPage.deliver(daemon.page(firstPage.request, 1));
+    const secondPage = await device.nextRead();
+    expect(secondPage.request).toMatchObject({ direction: "after", cursor: { seq: 2 } });
+    device.live(turnEnd("turn-1"));
+    secondPage.deliver(daemon.page(secondPage.request));
+    await endSecondTurn(daemon);
+  });
+});
+
+describe("a rewind that arrives while live rows wait", () => {
+  it.each([
+    ["after", false],
+    ["before", true],
+  ])("drops the rewound turn when it happens %s the page is read", async (_name, readsRewind) => {
+    const daemon = new DaemonHistory();
+    daemon.record(prompt("first"), reply("one", "m1"));
+    daemon.startTurn("turn-2");
+    daemon.record(prompt("second"));
+    await openCurrentChat(daemon);
+    daemon.record(reply("two ", "m2"), reply("more", "m2"));
 
     device.reload();
     const catchUp = await device.nextRead();
-    device.live(daemon.live(3));
-    device.owner.applyTimelineResponse(daemon.page(catchUp.request, { pageEnd: 2 }));
-    device.live(turnEnd("turn-1"), daemon.live(4));
-    device.owner.applyTimelineResponse(
-      daemon.page({
-        ...planTimelineTailFetch(),
-        direction: "after",
-        cursor: { epoch: EPOCH, seq: 2 },
-      }),
-    );
-    catchUp.deliver(daemon.page(catchUp.request));
-    device.live(turnEnd("turn-2"));
+    device.live(...daemon.live(5));
+    const beforeRewind = daemon.page(catchUp.request);
+    daemon.rewind(3);
+    const afterRewind = daemon.page(catchUp.request);
+    daemon.startTurn("turn-3");
+    daemon.record(prompt("instead"), reply("three", "m3"));
+    device.live(...daemon.live(6, 7, 8));
+    catchUp.deliver(readsRewind ? afterRewind : beforeRewind);
     await device.settle(daemon);
 
-    expectDaemonHistory(daemon);
+    expectChat(["prompt: first", "reply(m1): one", "prompt: instead", "reply(m3): three"], 8);
   });
 });
 
@@ -479,19 +497,15 @@ describe("a long absence", () => {
     const daemon = new DaemonHistory();
     await openCurrentChat(daemon);
     device.reconnect();
-    daemon.record(prompt("go"), reply("one", "m1"), prompt("again"), reply("two", "m2"));
+    daemon.record(prompt("go"), reply("one", "m1"));
+    daemon.startTurn("turn-2");
+    daemon.record(prompt("again"), reply("two", "m2"));
 
     const latest = await device.nextRead();
-    const history = daemon.page(latest.request);
-    latest.deliver({
-      ...history,
-      entries: history.entries.filter((entry) => entry.seqStart >= 3),
-      startCursor: { epoch: EPOCH, seq: 3 },
-      hasOlder: true,
-    });
+    latest.deliver(daemon.page(latest.request, 2));
     await device.settle(daemon);
 
-    expect(device.shown()).toEqual(["prompt: again", "reply(m2): two"]);
+    expectChat(["prompt: again", "reply(m2): two"], 4);
     expect(device.timeline()).toMatchObject({ status: "synced", older: "available" });
     expect(device.saved?.hasOlder).toBe(true);
   });
@@ -503,7 +517,7 @@ describe("a read that does not answer normally", () => {
     daemon.record(prompt("ask"), reply("one ", "m1"));
     await openCurrentChat(daemon);
     daemon.record(reply("two ", "m1"), reply("three ", "m1"));
-    device.live(daemon.live(4));
+    device.live(...daemon.live(4));
     return device.nextRead();
   }
 
@@ -514,14 +528,14 @@ describe("a read that does not answer normally", () => {
     device.reconnect();
     const catchUp = await device.nextRead();
     daemon.record(reply("two ", "m1"));
-    device.live(daemon.live(3));
-    expectDaemonHistory(daemon);
+    device.live(...daemon.live(3));
+    expectChat(["prompt: ask", "reply(m1): one two "], 3);
 
     catchUp.fail(new Error("timed out"));
-    await settled();
+    await device.becomes("error");
     daemon.record(reply("three", "m1"));
-    device.live(daemon.live(4));
-    expectDaemonHistory(daemon);
+    device.live(...daemon.live(4));
+    expectChat(["prompt: ask", "reply(m1): one two three"], 4);
   });
 
   it("reads again once per failure streak, and a successful read ends the streak", async () => {
@@ -532,30 +546,28 @@ describe("a read that does not answer normally", () => {
     expect(again.request).toEqual(catchUp.request);
     again.deliver(daemon.page(again.request));
     await device.settle(daemon);
-    expectDaemonHistory(daemon);
+    expectChat(["prompt: ask", "reply(m1): one two three "], 4);
 
     daemon.record(reply("four ", "m1"), reply("five", "m1"));
-    device.live(daemon.live(6));
+    device.live(...daemon.live(6));
     (await device.nextRead()).fail(new Error("timed out"));
     await device.settle(daemon);
-    expectDaemonHistory(daemon);
+    expectChat(["prompt: ask", "reply(m1): one two three four five"], 6);
   });
 
   it("leaves a read that failed with the connection to the reconnect", async () => {
     const daemon = new DaemonHistory();
     const catchUp = await openChatWithGap(daemon);
+    const readsBeforeLoss = device.readCount;
     // The request can fail before the chat hears that the connection is gone.
     catchUp.fail(new DaemonConnectionError("Transport closed", "DAEMON_CONNECTION_LOST"));
-    await settled();
-    expect(device.reads).toHaveLength(0);
+    await device.becomes("error");
+    expect(device.readCount).toBe(readsBeforeLoss);
 
     device.reconnect();
-    const afterReconnect = await device.nextRead();
-    await settled();
-    expect(device.reads).toHaveLength(0);
-    afterReconnect.deliver(daemon.page(afterReconnect.request));
     await device.settle(daemon);
-    expectDaemonHistory(daemon);
+    expect(device.readCount).toBe(readsBeforeLoss + 1);
+    expectChat(["prompt: ask", "reply(m1): one two three "], 4);
   });
 });
 
@@ -566,7 +578,7 @@ describe("a new chat", () => {
     device.open();
     const first = await device.nextRead();
     daemon.record(prompt("ask"), reply("one ", "m1"), reply("two ", "m1"));
-    device.live(daemon.live(3));
+    device.live(...daemon.live(3));
     expect(device.shown()).toEqual([]);
     return first;
   }
@@ -583,26 +595,23 @@ describe("a new chat", () => {
     device.owner.setActive(true);
     device.owner.replaceVisibleAgentIds("test", []);
     device.owner.replaceVisibleAgentIds("test", [AGENT_ID]);
-    await settled();
-    expect(device.reads).toHaveLength(0);
-
     second.deliver(daemon.page(second.request));
     await device.settle(daemon);
-    expectDaemonHistory(daemon);
+    expect(device.readCount).toBe(2);
+    expectChat(["prompt: ask", "reply(m1): one two "], 3);
   });
 
   it("reports the error when the second read fails too, and shows the whole reply after Retry", async () => {
     const daemon = new DaemonHistory();
     (await openWithReplyUnderWay(daemon)).fail(new Error("timed out"));
     (await device.nextRead()).fail(new Error("timed out"));
-    await settled();
-    expect(device.owner.getAgentTimelineStatus(AGENT_ID)).toBe("error");
-    expect(device.reads).toHaveLength(0);
+    await device.becomes("error");
+    expect(device.readCount).toBe(2);
     expect(device.shown()).toEqual([]);
 
     device.owner.retryVisibleAgentTimeline(AGENT_ID);
     await device.settle(daemon);
-    expectDaemonHistory(daemon);
+    expectChat(["prompt: ask", "reply(m1): one two "], 3);
   });
 });
 
@@ -614,25 +623,30 @@ describe("a chat whose history cannot be read", () => {
     device.reload();
     const catchUp = await device.nextRead();
     catchUp.fail(new Error("timed out"));
-    await settled();
+    await device.becomes("error");
 
     daemon.record(thought("missed"), reply("0 ", "m1"));
-    device.live(daemon.live(3));
+    // This page stops short of the live rows, so only the ones still held can follow it.
+    const page = daemon.page(catchUp.request);
+    device.live(...daemon.live(3));
     for (let count = 1; count <= MAX_WAITING_STREAM_EVENTS; count += 1) {
       daemon.record(reply(`${count} `, "m1"));
-      device.owner.applyStreamEvent(AGENT_ID, daemon.live(daemon.end));
+      device.owner.applyStreamEvent(AGENT_ID, daemon.live(count + 3)[0]!);
     }
     device.owner.retryVisibleAgentTimeline(AGENT_ID);
     const retry = await device.nextRead();
-    // The page stops short of the live rows, so only the ones still held can follow it.
-    retry.deliver(daemon.page(retry.request, { storedEnd: 3 }));
-    await settled();
-
+    expect(retry.request).toEqual(catchUp.request);
+    retry.deliver(page);
+    const rest = await device.nextRead();
+    expect(rest.request).toMatchObject({ direction: "after", cursor: { epoch: EPOCH, seq: 3 } });
     expect(device.shown().at(-1)).toBe("reply(m1): 0 ");
-    expect(device.reads.map(({ request }) => request)).toEqual([
-      expect.objectContaining({ direction: "after", cursor: { epoch: EPOCH, seq: 3 } }),
-    ]);
+
+    rest.deliver(daemon.page(rest.request));
     await device.settle(daemon);
-    expectDaemonHistory(daemon);
+    const counts = Array.from({ length: MAX_WAITING_STREAM_EVENTS + 1 }, (_, count) => `${count} `);
+    expectChat(
+      ["prompt: ask", "thought: missed", `reply(m1): ${counts.join("")}`],
+      MAX_WAITING_STREAM_EVENTS + 3,
+    );
   });
 });
